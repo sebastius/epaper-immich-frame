@@ -24,7 +24,7 @@ import Import
 import Part
 
 V = App.Vector
-HERE = "/home/bas/fotokijken/hardware"
+HERE = os.path.join(os.getcwd(), "hardware")   # draaien vanuit de hoofdmap van de repo
 
 # --- uit de tekeningen
 PCB_W, PCB_H = 138.5, 100.5
