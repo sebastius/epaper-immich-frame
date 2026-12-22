@@ -36,8 +36,27 @@ void startAccessPoint();
 void stopAccessPoint();
 bool accessPointActive();
 
-// Wordt true na "Opslaan" (herstart nodig) of "Nu een nieuwe foto"; lezen zet ze terug.
+// Wordt true na "Opslaan" (herstart nodig) of "Nu een nieuwe foto"/"Vorige foto"; lezen zet ze terug.
 bool takeRestartRequest();
-bool takeFetchRequest();
+bool takeFetchRequest(bool &previous);
+
+// Na "Opslaan" van alleen beeld-/lijstinstellingen: opnieuw inlezen zonder herstart, en
+// (als `rerender`) de huidige foto opnieuw omzetten.
+bool takeApplyRequest(bool &rerender);
+
+// Nieuwe instellingen bewaren en laten ingaan (herstart, opnieuw omzetten of meteen).
+// Alleen aanroepen met de lock vast.
+enum class Change { Restart, Rerender, Apply };
+Change submitSettings(const Settings &s, const char *source);
+
+// Zoals de knoppen op de pagina: nieuwe (of vorige) foto.
+void requestFetch(bool previous);
+
+// Voor MQTT: de JPEG op het scherm en een teller die bij elke nieuwe foto ophoogt.
+// Alleen gebruiken met de lock vast.
+const uint8_t *photoForPublish(size_t &len, uint32_t &version);
+
+// De bewaarde JPEG (alleen te gebruiken door de hoofdtaak, die hem ook vrijgeeft).
+const uint8_t *photoData(size_t &len);
 
 }  // namespace webui

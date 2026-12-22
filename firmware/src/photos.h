@@ -19,4 +19,10 @@ struct Result {
 // krijgt korte omschrijvingen van wat er gebeurt, voor de webinterface.
 Result fetchFrame(const Settings &s, uint8_t *frame, void (*progress)(const char *) = nullptr);
 
+// De foto van vóór de huidige nog eens (herhaald: steeds verder terug, tot 30 foto's).
+Result fetchPrevious(const Settings &s, uint8_t *frame, void (*progress)(const char *) = nullptr);
+
+// Een al gedownloade foto opnieuw omzetten (na het wijzigen van beeldinstellingen).
+bool renderJpeg(const Settings &s, const uint8_t *jpeg, size_t len, uint8_t *frame, String &err);
+
 }  // namespace photos

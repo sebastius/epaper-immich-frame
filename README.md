@@ -4,7 +4,8 @@ A self-updating photo frame: an **ESP32-S3** and a colour e-paper panel show a r
 photo from an album in your own [Immich](https://immich.app) server. No extra server
 needed: the ESP32 downloads, crops, colour-corrects and dithers the photo itself. You
 set it up from your phone: the frame opens its own WiFi network and shows the
-instructions on its screen.
+instructions on its screen. Optionally it shows up in **Home Assistant** (MQTT), with
+buttons, sensors, the current photo and the image settings.
 
 One firmware supports two builds:
 
@@ -28,6 +29,7 @@ flowchart LR
     end
     esp -- SPI --> panel[[e-paper panel]]
     phone([Phone or laptop]) -- "web page: settings, current photo" --> esp
+    esp <-- "MQTT (optional)" --> hass([Home Assistant])
 ```
 
 1. The ESP32 picks a random photo from an Immich album (`/api/search/random`, skipping
@@ -42,10 +44,9 @@ flowchart LR
    faithful results.
 4. It refreshes the panel and waits until the next photo, or sleeps (battery mode).
 
-| | 13.3" (1200×1600) | 5.65" (600×448) |
-|---|---|---|
-| Decode + convert | ~27 s | ~5–7 s |
-| Whole update incl. WiFi and HTTPS | ~35 s + 30 s refresh | ~20 s |
+On the 13.3" panel (1440×1920 preview → 1200×1600) decoding takes 1.5 s and converting
+4 s; a whole update including WiFi and HTTPS takes about 12 s, plus 30 s for the panel
+refresh. (The 5.65" build should be faster still; not re-measured since the speed-ups.)
 
 Certificates are verified with the built-in CA bundle.
 
@@ -64,32 +65,77 @@ Certificates are verified with the built-in CA bundle.
    (save). The frame restarts, joins your WiFi and shows the first photo about a minute
    later. If it can't connect, the instructions come back on the screen.
 
-The setup screen also appears when the frame can't reach your WiFi (for 10 minutes, then
-it retries) and when you press one of the EE02's buttons.
+The setup screen also appears when the frame can't reach your WiFi and when you press
+KEY3 on the EE02. After a WiFi failure it shows the instructions and its own network once
+(for 10 minutes); after that it keeps retrying every 5 minutes without refreshing the
+screen, so a long outage doesn't drain the battery.
+
+### Buttons (EE02)
+
+| Button | |
+|---|---|
+| **KEY1** | new photo |
+| **KEY2** | previous photo (press again to go further back, up to 30; the history is lost on a restart) |
+| **KEY3** | setup: own WiFi network and instructions for 10 minutes |
+| RESET | restarts the frame, which then fetches a new photo |
+
+The slide switch connects the battery. In low-power mode the buttons also wake the frame.
 
 ### The web page
 
 | Section | Settings |
 |---|---|
-| Status | WiFi, last result, battery voltage, what the frame is busy with, the photo on the screen (name, date, link to Immich), **Nu een nieuwe foto** (new photo now) |
-| Wifi | network (with a list of networks it sees; 2.4 GHz only), password |
+| Status | WiFi, IP address and `name.local` link, MAC, last result, battery voltage, what the frame is busy with, the photo on the screen (name, date, link to Immich), **Nu een nieuwe foto** / **Vorige foto** (new / previous photo) |
+| Wifi | network (with a list of networks it sees; 2.4 GHz only), password, host name on the network (default `fotolijst`) |
 | Immich | address, API key, album name or id (shared albums work too) |
 | Lijstje (frame) | orientation (portrait/landscape, both also 180° turned), crop or fit with white borders, prefer photos in the frame's orientation, how often a new photo (10 min to daily), power mode (EE02) |
+| Home Assistant (MQTT) | broker, port, user, password, connection status |
+| Toegang (access) | optional password for the page |
 | Beeld (image) | saturation, contrast, brightness, warmth, and a button that fills in the defaults |
 
-The password and API key fields have an eye button to show what's stored. **There is no
-login on the page**: anyone on your network who opens it can read them. The page keeps
-working while the frame downloads or refreshes; it reloads itself until the frame is done.
+Secret fields have an eye button to show what's stored. Without a page password anyone
+on your network can read them; with one, the browser asks for user `fotolijst` and that
+password. It's HTTP Basic auth without HTTPS, so it keeps out housemates, not someone
+sniffing the network. Through the frame's own WiFi network no password is needed, so
+KEY3 always gets you back in.
+
+The page keeps working while the frame downloads or refreshes; it reloads itself until
+the frame is done. Changing only image or frame settings doesn't restart the frame: it
+re-converts the photo on the screen, at most once every 3 minutes (the panel maker's
+advice). Changing WiFi, Immich, MQTT, the host name or the power mode restarts it.
 
 In "always on" mode the page stays reachable on your home network at the frame's IP
-address or **http://fotolijst.local**.
+address or **http://fotolijst.local** (or the host name you chose).
+
+### Home Assistant
+
+Fill in your MQTT broker on the web page (an IP address or a name your router's DNS
+knows; `.local` names only work if the broker announces itself over mDNS). The frame
+then appears by itself under *Settings → Devices & services → MQTT* as **Fotolijst**
+(MQTT discovery, prefix `homeassistant`):
+
+| Kind | Entities |
+|---|---|
+| Buttons | New photo, previous photo |
+| Sensors | photo (name, date), last result, busy with, battery, WiFi signal, IP address |
+| Image | the photo on the screen |
+| Settings | saturation, contrast, brightness, warmth; orientation, crop or fit, interval; prefer matching orientation |
+
+Topics live under `fotolijst/<host name>/`. Commands are retained, so in low-power mode
+they wait at the broker until the frame wakes up; the frame clears them once handled.
+In low-power mode the frame stays awake up to 20 s after a photo to send its state and
+pick up waiting commands, and the entities keep their last values instead of going
+unavailable.
+
+Mosquitto 2.x only listens on localhost unless its config has a `listener 1883` line
+(with `allow_anonymous false` and a `password_file`); give the frame its own user.
 
 ### Power modes (EE02)
 
 | Mode | |
 |---|---|
 | **Always on** (USB power) | Stays awake between photos; the web page is always reachable. |
-| **Low power** (battery) | Deep sleep between photos. Press any of the three buttons to wake it and open the setup network for 10 minutes. |
+| **Low power** (battery) | Deep sleep between photos. The buttons wake it (KEY3 opens the setup network for 10 minutes); the web page is only reachable that way. |
 
 The frame can't tell a USB charger from a battery, so you pick the mode on the web page.
 
@@ -107,7 +153,7 @@ The firmware uses the pins from Seeed's Seeed_GFX2 library and the EE02 schemati
 | DC / RST / BUSY | 10 / 38 / 4 |
 | Panel power enable | 43 |
 | Battery ADC / ADC enable | 1 / 6 |
-| Buttons | 2, 3, 5 |
+| Buttons KEY1 / KEY2 / KEY3 | 2 / 3 / 5 |
 
 The panel (T133A01) is natively portrait and has two controllers, one per half (600
 columns each). A refresh takes about 30 s; don't refresh more often than every 3 minutes.
@@ -190,9 +236,9 @@ photo immediately. The log never prints the WiFi password or API key.
 
 | | |
 |---|---|
-| ✅ | 13.3" panel, setup screen, web page, Immich fetch, portrait orientation, current photo on the page (tested) |
+| ✅ | 13.3" panel, setup screen, web page (incl. page password and re-converting), Immich fetch, portrait orientation, buttons, previous photo, Home Assistant over MQTT (tested) |
 | ⚠️ | 13.3" colours: the Spectra 6 palette in `firmware/src/palettes.h` is an estimate, not yet measured |
-| ⚠️ | Not yet tested on hardware: low-power mode and the buttons, battery voltage (the 1:2 divider is an assumption), the `s3_5in65` build of this firmware |
+| ⚠️ | Not yet tested on hardware: low-power mode, battery voltage (the 1:2 divider is an assumption), the `s3_5in65` build of this firmware |
 | ⚠️ | `tools/convert.py` and `tools/calibrate.py` still speak the old serial protocol for the 5.65" panel and need updating |
 
 ## Tools
@@ -218,6 +264,12 @@ with `tools/epaper.py`.
   The panel always picks the same waveform at room temperature (11.4 s refresh).
 - **Purple border.** The thin purple line around the active area is part of the panel;
   none of the eight border settings (register 0x50) change it.
+- **Optimisation.** This PlatformIO platform compiles with no `-O` flag, i.e. `-O0`, which
+  made decoding and converting almost three times slower; `platformio.ini` adds `-O2`. The
+  conversion loop also works in integers (lookup tables for contrast/brightness/warmth,
+  Floyd–Steinberg errors in sixteenths), which is much faster than float on the ESP32.
+- **Large MQTT messages.** PubSubClient computes the packet length in 16 bits, so it can't
+  send anything over 64 KB; the photo is sent with a hand-built PUBLISH header.
 - **JPEGDEC channel order.** Depending on the internal code path (plain C, SSE on a PC,
   ESP32-S3 SIMD) the decoder's output has red and blue swapped or not. The firmware decodes a
   tiny red JPEG at each scale once to find out.

@@ -172,8 +172,6 @@ void setPixel(const Target &t, uint8_t *frame, int x, int y, int idx) {
 
 // ------------------------------------------------------------------ verwerking
 
-static inline float clip(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (float)(int)(v + 0.5f); }
-
 // Waar elke doelpixel zijn bronpixels vandaan haalt.
 struct Mapping {
   int vw, vh;               // kijkbeeld
@@ -222,27 +220,52 @@ static void buildMapping(const Image &src, int vw, int vh, Fit fit, float cx, fl
   }
 }
 
-// Gemiddelde over het bronvlak van doelpixel x op bronrijen [ya, yb), daarna verzadiging.
-static inline void samplePixel(const Image &src, const Mapping &m, int x, int ya, int yb,
-                               float sat, float out[3]) {
+// Alles hieronder rekent met gehele getallen: dat is op de ESP32 veel sneller dan float.
+static inline int clamp255(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+// Vaste-kommafactoren (Q16) om een som van n 5- of 6-bitswaarden naar 0..255 te schalen.
+struct Scale {
+  uint32_t k5[256], k6[256];
+  Scale() {
+    for (int n = 1; n < 256; n++) {
+      k5[n] = (uint32_t)(65536.0 * 255 / (31.0 * n) + 0.5);
+      k6[n] = (uint32_t)(65536.0 * 255 / (63.0 * n) + 0.5);
+    }
+    k5[0] = k6[0] = 0;
+  }
+};
+static const Scale scale;
+
+// Gemiddelde over het bronvlak van doelpixel x op bronrijen [ya, yb), daarna verzadiging
+// (Pillow's ImageEnhance.Color: mengen met de grijswaarde).
+static inline void samplePixel(const Image &src, const Mapping &m, int x, int ya, int yb, int satQ8,
+                               int out[3]) {
   uint32_t r = 0, g = 0, b = 0;
   const int xa = m.xs0[x], xb = m.xs1[x];
   for (int yy = ya; yy < yb; yy++) {
     const uint16_t *q = src.px + (size_t)yy * src.w + xa;
     for (int xx = xa; xx < xb; xx++, q++) {
       uint16_t p = *q;
-      r += (p >> 11) & 0x1F;
+      r += p >> 11;
       g += (p >> 5) & 0x3F;
       b += p & 0x1F;
     }
   }
-  const float inv = 1.0f / (float)((yb - ya) * (xb - xa));   // enige deling per pixel
-  float fr = clip(r * inv * (255.0f / 31)), fg = clip(g * inv * (255.0f / 63)),
-        fb = clip(b * inv * (255.0f / 31));
-  float l = fr * 0.299f + fg * 0.587f + fb * 0.114f;
-  out[0] = clip(l + sat * (fr - l));
-  out[1] = clip(l + sat * (fg - l));
-  out[2] = clip(l + sat * (fb - l));
+  const int n = (yb - ya) * (xb - xa);
+  int fr, fg, fb;
+  if (n < 256) {
+    fr = (int)((r * scale.k5[n] + 32768) >> 16);
+    fg = (int)((g * scale.k6[n] + 32768) >> 16);
+    fb = (int)((b * scale.k5[n] + 32768) >> 16);
+  } else {
+    fr = (int)((r * 255 + 15 * n) / (31 * n));
+    fg = (int)((g * 255 + 31 * n) / (63 * n));
+    fb = (int)((b * 255 + 15 * n) / (31 * n));
+  }
+  const int l = (fr * 19595 + fg * 38470 + fb * 7471 + 32768) >> 16;
+  out[0] = clamp255(l + ((satQ8 * (fr - l) + 128) >> 8));
+  out[1] = clamp255(l + ((satQ8 * (fg - l) + 128) >> 8));
+  out[2] = clamp255(l + ((satQ8 * (fb - l) + 128) >> 8));
 }
 
 static inline void rowRange(const Image &src, const Mapping &m, int y, int &ya, int &yb) {
@@ -253,49 +276,66 @@ static inline void rowRange(const Image &src, const Mapping &m, int y, int &ya, 
   if (yb > src.h) yb = src.h;
 }
 
-static inline int nearest(const Target &t, float r, float g, float b) {
-  int best = 0;
-  float bestD = 1e30f;
-  for (int k = 0; k < t.paletteN; k++) {
-    float dr = r - t.palette[k].r, dg = g - t.palette[k].g, db = b - t.palette[k].b;
-    float d = dr * dr + dg * dg + db * db;
-    if (d < bestD) { bestD = d; best = k; }
-  }
-  return best;
-}
-
 bool render(const Image &src, const Target &t, Fit fit, float cx, float cy, const Params &p,
             uint8_t *frame, uint8_t *preview) {
   if (!src.px) return false;
   int vw, vh;
   viewSize(t, vw, vh);
-  if (vw > MAX_VIEW_W) return false;
+  if (vw > MAX_VIEW_W || t.paletteN > 8) return false;
   static Mapping m;   // ~6 KB: niet op de stack
   buildMapping(src, vw, vh, fit, cx, cy, m);
+  const int satQ8 = (int)(p.saturation * 256 + 0.5f);
 
   // Gemiddelde helderheid (voor het contrast, zoals Pillow's ImageEnhance.Contrast) uit een
   // steekproef van 1 op 16 pixels: scheelt een volledige extra doorgang of een tussenbuffer.
-  double lsum = 0;
-  long n = 0;
-  float c[3];
+  uint64_t lsum = 0;
+  uint32_t n = 0;
+  int c[3];
   for (int y = m.dy0; y < m.dy0 + m.dh; y += 4) {
     int ya, yb;
     rowRange(src, m, y, ya, yb);
     for (int x = 0; x < m.dw; x += 4) {
-      samplePixel(src, m, x, ya, yb, p.saturation, c);
-      lsum += c[0] * 0.299f + c[1] * 0.587f + c[2] * 0.114f;
+      samplePixel(src, m, x, ya, yb, satQ8, c);
+      lsum += (c[0] * 19595 + c[1] * 38470 + c[2] * 7471 + 32768) >> 16;
       n++;
     }
   }
-  const float mean = n ? (float)(int)(lsum / n + 0.5) : 128;
+  const int mean = n ? (int)((lsum + n / 2) / n) : 128;
 
-  // Regel voor regel: kleurbewerking en Floyd-Steinberg tegen de paneelkleuren.
-  static float errA[(MAX_VIEW_W + 2) * 3], errB[(MAX_VIEW_W + 2) * 3];
-  float *errCur = errA, *errNext = errB;
+  // Contrast, helderheid en warmte werken per kanaal: één opzoektabel per kanaal.
+  static uint8_t lut[3][256];
+  for (int v = 0; v < 256; v++) {
+    float e = std::min(255.0f, std::max(0.0f, (float)(int)(mean + p.contrast * (v - mean) + 0.5f)));
+    e = std::min(255.0f, std::max(0.0f, (float)(int)(e * p.brightness + 0.5f)));
+    lut[0][v] = (uint8_t)std::min(255, (int)(e * (1 + p.warmth)));
+    lut[1][v] = (uint8_t)e;
+    lut[2][v] = (uint8_t)std::max(0, (int)(e * (1 - p.warmth / 2)));
+  }
+
+  int pr[8], pg[8], pb[8], pc[8];
+  for (int k = 0; k < t.paletteN; k++) {
+    pr[k] = t.palette[k].r;
+    pg[k] = t.palette[k].g;
+    pb[k] = t.palette[k].b;
+    pc[k] = t.palette[k].code;
+  }
+
+  // Floyd-Steinberg; de fout wordt als 16-voud bijgehouden, dan is de verdeling 7/3/5/1 exact.
+  static int16_t errA[(MAX_VIEW_W + 2) * 3], errB[(MAX_VIEW_W + 2) * 3];
+  int16_t *errCur = errA, *errNext = errB;
   memset(errA, 0, sizeof errA);
   memset(errB, 0, sizeof errB);
-  const float warmR = 1 + p.warmth, warmB = 1 - p.warmth / 2;
+
+  // Kijkpositie (x, y) -> paneelindex base + x * step (zie toPanel).
+  const int W = t.panelW, H = t.panelH;
   for (int y = 0; y < vh; y++) {
+    long base, step;
+    switch (t.rotation) {
+      case 90: base = W - 1 - y; step = W; break;
+      case 180: base = (long)(H - 1 - y) * W + (W - 1); step = -1; break;
+      case 270: base = (long)(H - 1) * W + y; step = -W; break;
+      default: base = (long)y * W; step = 1;
+    }
     const bool inRows = y >= m.dy0 && y < m.dy0 + m.dh;
     int ya = 0, yb = 0;
     if (inRows) rowRange(src, m, y, ya, yb);
@@ -305,33 +345,37 @@ bool render(const Image &src, const Target &t, Fit fit, float cx, float cy, cons
       if (!inRows || sx < 0 || sx >= m.dw) {
         best = 1;   // wit (paletindex 1): rand bij passend maken
       } else {
-        samplePixel(src, m, sx, ya, yb, p.saturation, c);
-        for (int k = 0; k < 3; k++) c[k] = clip(clip(mean + p.contrast * (c[k] - mean)) * p.brightness);
-        if (p.warmth != 0) {
-          c[0] = std::min(255.0f, (float)(int)(c[0] * warmR));
-          c[2] = (float)(int)(c[2] * warmB);
+        samplePixel(src, m, sx, ya, yb, satQ8, c);
+        int16_t *e = errCur + (x + 1) * 3;
+        const int r = clamp255(lut[0][c[0]] + ((e[0] + 8) >> 4));
+        const int g = clamp255(lut[1][c[1]] + ((e[1] + 8) >> 4));
+        const int b = clamp255(lut[2][c[2]] + ((e[2] + 8) >> 4));
+        best = 0;
+        int bestD = 1 << 30;
+        for (int k = 0; k < t.paletteN; k++) {
+          const int dr = r - pr[k], dg = g - pg[k], db = b - pb[k];
+          const int d = dr * dr + dg * dg + db * db;
+          if (d < bestD) { bestD = d; best = k; }
         }
-        float *e = errCur + (x + 1) * 3;
-        float r = clip(c[0] + e[0]), g = clip(c[1] + e[1]), b = clip(c[2] + e[2]);
-        best = nearest(t, r, g, b);
-        float er = r - t.palette[best].r, eg = g - t.palette[best].g, eb = b - t.palette[best].b;
-        constexpr float F7 = 7 / 16.0f, F3 = 3 / 16.0f, F5 = 5 / 16.0f, F1 = 1 / 16.0f;
-        float *right = e + 3, *dl = errNext + x * 3, *dn = dl + 3, *dr = dn + 3;
-        right[0] += er * F7; right[1] += eg * F7; right[2] += eb * F7;
-        dl[0] += er * F3;    dl[1] += eg * F3;    dl[2] += eb * F3;
-        dn[0] += er * F5;    dn[1] += eg * F5;    dn[2] += eb * F5;
-        dr[0] += er * F1;    dr[1] += eg * F1;    dr[2] += eb * F1;
+        const int er = r - pr[best], eg = g - pg[best], eb = b - pb[best];
+        int16_t *right = e + 3, *dl = errNext + x * 3, *dn = dl + 3, *dr = dn + 3;
+        right[0] += er * 7; right[1] += eg * 7; right[2] += eb * 7;
+        dl[0] += er * 3;    dl[1] += eg * 3;    dl[2] += eb * 3;
+        dn[0] += er * 5;    dn[1] += eg * 5;    dn[2] += eb * 5;
+        dr[0] += er;        dr[1] += eg;        dr[2] += eb;
       }
-      setPixel(t, frame, x, y, best);
+      const size_t i = (size_t)(base + x * step);
+      uint8_t &px = frame[i >> 1];
+      px = (i & 1) ? (uint8_t)((px & 0xF0) | pc[best]) : (uint8_t)((px & 0x0F) | (pc[best] << 4));
       if (preview) {
         uint8_t *o = preview + ((size_t)y * vw + x) * 3;
-        o[0] = t.palette[best].r;
-        o[1] = t.palette[best].g;
-        o[2] = t.palette[best].b;
+        o[0] = pr[best];
+        o[1] = pg[best];
+        o[2] = pb[best];
       }
     }
     std::swap(errCur, errNext);
-    memset(errNext, 0, sizeof errA);
+    memset(errNext, 0, (vw + 2) * 3 * sizeof(int16_t));
   }
   return true;
 }

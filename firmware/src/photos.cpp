@@ -16,6 +16,7 @@ static constexpr int RECENT = 30;           // zoveel recent getoonde foto's ove
 // In RTC-geheugen, zodat de lijst een diepe slaap overleeft.
 RTC_DATA_ATTR static char recent[RECENT][40];
 RTC_DATA_ATTR static int recentNext = 0;
+RTC_DATA_ATTR static int historyBack = 0;    // 0 = de nieuwste getoonde foto staat op het scherm
 static String albumId, albumFor;            // gevonden album-id en voor welke naam/URL
 
 // ------------------------------------------------------------ HTTP
@@ -202,6 +203,33 @@ static void remember(const String &id) {
   recentNext = (recentNext + 1) % RECENT;
 }
 
+bool renderJpeg(const Settings &s, const uint8_t *jpeg, size_t len, uint8_t *frame, String &err) {
+  int w, h;
+  if (!img::jpegSize(jpeg, len, w, h)) {
+    err = "geen bruikbare JPEG";
+    return false;
+  }
+  const img::Target t{PANEL_W, PANEL_H, s.rotation, PALETTE, PALETTE_N};
+  const img::Fit fit = s.contain ? img::Fit::Contain : img::Fit::Fill;
+  int minW, minH;
+  img::neededSize(t, fit, w, h, minW, minH);
+  uint32_t t0 = millis();
+  img::Image im;
+  if (!img::decodeJpeg(jpeg, len, minW, minH, im)) {
+    err = "decoderen mislukt (geheugen?)";
+    return false;
+  }
+  uint32_t t1 = millis();
+  img::Params p{s.saturation, s.contrast, s.brightness, s.warmth};
+  // Bij bijsnijden de bovenkant van de foto iets meer in beeld houden (hoofden).
+  bool ok = img::render(im, t, fit, 0.5f, 0.35f, p, frame);
+  logf("foto %dx%d -> %dx%d: decoderen %lu ms, omzetten %lu ms\n", w, h, im.w, im.h,
+       (unsigned long)(t1 - t0), (unsigned long)(millis() - t1));
+  img::freeImage(im);
+  if (!ok) err = "omzetten mislukt (geheugen?)";
+  return ok;
+}
+
 static Result fromImmich(const Settings &s, uint8_t *frame, void (*progress)(const char *)) {
   auto say = [&](const char *what) {
     if (progress) progress(what);
@@ -261,28 +289,10 @@ static Result fromImmich(const Settings &s, uint8_t *frame, void (*progress)(con
     const bool portrait = h > w;
     if (s.onlyMatching && (int)portrait != want && downloads < MAX_DOWNLOADS) continue;
 
-    const img::Fit fit = s.contain ? img::Fit::Contain : img::Fit::Fill;
-    int minW, minH;
-    img::neededSize(t, fit, w, h, minW, minH);
     say("foto omzetten");
-    uint32_t t0 = millis();
-    img::Image im;
-    if (!img::decodeJpeg(r.body.data, r.body.len, minW, minH, im)) {
-      res.message = "decoderen mislukt (geheugen?)";
-      continue;
-    }
-    uint32_t t1 = millis();
-    img::Params p{s.saturation, s.contrast, s.brightness, s.warmth};
-    // Bij bijsnijden de bovenkant van de foto iets meer in beeld houden (hoofden).
-    bool ok = img::render(im, t, fit, 0.5f, 0.35f, p, frame);
-    logf("foto %dx%d -> %dx%d: decoderen %lu ms, omzetten %lu ms\n", w, h, im.w, im.h,
-         (unsigned long)(t1 - t0), (unsigned long)(millis() - t1));
-    img::freeImage(im);
-    if (!ok) {
-      res.message = "omzetten mislukt (geheugen?)";
-      continue;
-    }
+    if (!renderJpeg(s, r.body.data, r.body.len, frame, res.message)) continue;
     remember(c.id);
+    historyBack = 0;
     res.ok = true;
     res.sleepSeconds = s.refreshSeconds;
     res.message = String(portrait ? "staande" : "liggende") + " foto " + c.id.substring(0, 8);
@@ -299,6 +309,52 @@ static Result fromImmich(const Settings &s, uint8_t *frame, void (*progress)(con
 }
 
 // ------------------------------------------------------------ publiek
+
+Result fetchPrevious(const Settings &s, uint8_t *frame, void (*progress)(const char *)) {
+  Result res;
+  res.sleepSeconds = s.refreshSeconds;   // daarna gewoon verder met nieuwe foto's
+  const int back = historyBack + 1;
+  const char *id = back < RECENT ? recent[(recentNext - 1 - back + 2 * RECENT) % RECENT] : "";
+  if (!id[0]) {
+    res.message = "geen eerdere foto bekend";
+    return res;
+  }
+  if (progress) progress("vorige foto opzoeken");
+  JsonDocument filter;
+  filter["id"] = true;
+  filter["originalFileName"] = true;
+  filter["fileCreatedAt"] = true;
+  filter["exifInfo"]["dateTimeOriginal"] = true;
+  filter["exifInfo"]["exifImageWidth"] = true;
+  filter["exifInfo"]["exifImageHeight"] = true;
+  filter["exifInfo"]["orientation"] = true;
+  Response info;
+  JsonDocument doc;
+  if (!request(s.immichUrl + "/api/assets/" + id, "GET", s.immichKey, "", info) ||
+      deserializeJson(doc, info.body.data, info.body.len, DeserializationOption::Filter(filter))) {
+    res.message = "vorige foto opvragen: " + httpError(info);
+    return res;
+  }
+  Candidate c = candidate(doc.as<JsonObject>());
+  if (progress) progress("foto downloaden");
+  Response r;
+  if (!request(s.immichUrl + "/api/assets/" + c.id + "/thumbnail?size=preview", "GET", s.immichKey, "", r)) {
+    res.message = "foto downloaden: " + httpError(r);
+    return res;
+  }
+  if (progress) progress("foto omzetten");
+  if (!renderJpeg(s, r.body.data, r.body.len, frame, res.message)) return res;
+  historyBack = back;
+  res.ok = true;
+  res.message = "vorige foto " + c.id.substring(0, 8) + " (" + String(back) + " terug)";
+  res.id = c.id;
+  res.name = c.name;
+  res.date = c.date;
+  res.jpeg = r.body.data;
+  res.jpegLen = r.body.len;
+  r.body.data = nullptr;
+  return res;
+}
 
 Result fetchFrame(const Settings &s, uint8_t *frame, void (*progress)(const char *)) {
   Result r;

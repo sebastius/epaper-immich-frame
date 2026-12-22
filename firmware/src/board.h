@@ -15,6 +15,8 @@ constexpr int PIN_DC = 10, PIN_RST = 38, PIN_BUSY = 4;
 constexpr int PIN_PANEL_PWR = 43;                   // paneelvoeding, actief hoog
 constexpr int PIN_BAT_ADC = 1, PIN_BAT_ADC_EN = 6;  // accuspanning via deler
 constexpr int BUTTON_PINS[] = {2, 3, 5};            // actief laag, externe pull-up
+// KEY1 = GPIO 2, KEY2 = GPIO 3, KEY3 = GPIO 5 (nagemeten op het bordje)
+constexpr int BUTTON_NEW = 2, BUTTON_PREV = 3, BUTTON_SETUP = 5;   // nieuwe foto / vorige / instellen
 constexpr bool HAS_BATTERY = true;
 static const PaletteColor *const PALETTE = PALETTE_SPECTRA6;
 constexpr int PALETTE_N = 6;
@@ -30,6 +32,7 @@ constexpr int PIN_DC = 9, PIN_RST = 8, PIN_BUSY = 7;
 constexpr int PIN_PANEL_PWR = -1;
 constexpr int PIN_BAT_ADC = -1, PIN_BAT_ADC_EN = -1;
 constexpr int BUTTON_PINS[] = {-1};
+constexpr int BUTTON_NEW = -1, BUTTON_PREV = -1, BUTTON_SETUP = -1;
 constexpr bool HAS_BATTERY = false;
 static const PaletteColor *const PALETTE = PALETTE_ACEP7;
 constexpr int PALETTE_N = 7;

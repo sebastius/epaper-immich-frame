@@ -5,6 +5,7 @@
 #include <WiFi.h>
 
 #include "board.h"
+#include "ha.h"
 #include "log.h"
 
 namespace webui {
@@ -14,7 +15,8 @@ static DNSServer dns;
 static Settings *cfg = nullptr;
 static Status *status = nullptr;
 static volatile bool apOn = false;
-static volatile bool restartReq = false, fetchReq = false;
+static volatile bool prevReq = false;
+static volatile bool restartReq = false, fetchReq = false, applyReq = false, rerenderReq = false;
 static SemaphoreHandle_t mutex = nullptr;   // server, DNS, status en shown[]
 static uint8_t *photo = nullptr;            // JPEG van de foto op het scherm
 static size_t photoLen = 0;
@@ -46,14 +48,6 @@ static void scanNetworks() {
   WiFi.scanDelete();
 }
 
-// Omschrijving van een rotatie, gezien vanuit hoe het paneel van zichzelf staat.
-static String rotationLabel(int r) {
-  bool viewPortrait = ((r == 90 || r == 270) ? PANEL_W : PANEL_H) > ((r == 90 || r == 270) ? PANEL_H : PANEL_W);
-  String s = viewPortrait ? "Staand" : "Liggend";
-  if (r >= 180) s += " (180&deg; gedraaid)";
-  return s;
-}
-
 static String option(const String &value, const String &label, bool selected) {
   return "<option value=\"" + value + "\"" + (selected ? " selected" : "") + ">" + label + "</option>";
 }
@@ -76,8 +70,20 @@ static String secretField(const char *name, const String &value) {
          "');i.type=i.type=='password'?'text':'password'\">&#128065;</button></div>";
 }
 
+// Wachtwoord voor de pagina, als dat is ingesteld. Via het eigen wifipunt nooit: dat is al
+// beveiligd met het wachtwoord op het scherm, en zo kom je er altijd weer in.
+static bool allowed() {
+  if (cfg->webPass.isEmpty()) return true;
+  if (apOn && server.client().localIP() == WiFi.softAPIP()) return true;
+  if (server.authenticate("fotolijst", cfg->webPass.c_str())) return true;
+  logf("web: wachtwoord gevraagd\n");
+  server.requestAuthentication(BASIC_AUTH, "Fotolijst", "Wachtwoord nodig");
+  return false;
+}
+
 static void handleRoot() {
   logf("web: GET /\n");
+  if (!allowed()) return;
   const Settings &s = *cfg;
   String h;
   h.reserve(8000);
@@ -91,11 +97,19 @@ static void handleRoot() {
   // Status
   h += "<fieldset><legend>Status</legend><table>";
   h += "<tr><td>Lijst</td><td>" + esc(BOARD_NAME) + "</td></tr>";
-  if (WiFi.status() == WL_CONNECTED)
-    h += "<tr><td>Wifi</td><td>" + esc(WiFi.SSID()) + " (" + WiFi.localIP().toString() + ", " +
-         String(WiFi.RSSI()) + " dBm)</td></tr>";
-  else
+  if (WiFi.status() == WL_CONNECTED) {
+    const String ip = WiFi.localIP().toString();
+    h += "<tr><td>Wifi</td><td>" + esc(WiFi.SSID()) + " (" + String(WiFi.RSSI()) + " dBm)</td></tr>";
+    h += "<tr><td>Adres</td><td><a href=\"http://" + ip + "/\">" + ip + "</a>";
+    if (!cfg->lowPower)
+      h += " &middot; <a href=\"http://" + esc(cfg->hostname) + ".local/\">" + esc(cfg->hostname) + ".local</a>";
+    h += "</td></tr>";
+  } else {
     h += "<tr><td>Wifi</td><td>niet verbonden</td></tr>";
+  }
+  if (apOn)
+    h += "<tr><td>Wifipunt</td><td>" + esc(apName()) + " (" + WiFi.softAPIP().toString() + ")</td></tr>";
+  h += "<tr><td>MAC</td><td>" + WiFi.macAddress() + "</td></tr>";
   String ago = status->lastMillis ? " (" + String((millis() - status->lastMillis) / 60000) + " min geleden)" : "";
   h += "<tr><td>Laatste foto</td><td class=" + String(status->lastOk ? "ok" : "err") + ">" +
        esc(status->lastResult) + ago + "</td></tr>";
@@ -114,14 +128,18 @@ static void handleRoot() {
     h += " &middot; <a target=_blank href=\"" + esc(cfg->immichUrl) + "/photos/" + esc(status->photoId) +
          "\">in Immich openen</a></p>";
   }
-  h += "<form method=post action=/now><button>Nu een nieuwe foto</button></form></fieldset>";
+  h += "<form method=post action=/now><button>Nu een nieuwe foto</button>"
+       "<button formaction=/prev>Vorige foto</button></form></fieldset>";
 
   h += "<form method=post action=/save>";
 
   // Wifi
   h += "<fieldset><legend>Wifi</legend><label>Netwerk (alleen 2,4 GHz)</label>"
        "<input name=ssid list=nets required value=\"" + esc(s.wifiSsid) + "\"><datalist id=nets>" +
-       scanOptions + "</datalist><label>Wachtwoord</label>" + secretField("pass", s.wifiPass) + "</fieldset>";
+       scanOptions + "</datalist><label>Wachtwoord</label>" + secretField("pass", s.wifiPass) +
+       "<label>Naam op het netwerk</label><input name=host required maxlength=32 pattern=\"[a-z0-9]([a-z0-9\\-]*[a-z0-9])?\" value=\"" +
+       esc(s.hostname) + "\"><div class=hint>Kleine letters, cijfers en '-'. De lijst is dan ook bereikbaar als "
+       "http://<i>naam</i>.local (niet in de zuinige stand).</div></fieldset>";
 
   // Immich
   h += "<fieldset><legend>Immich</legend><label>Adres</label>"
@@ -134,7 +152,7 @@ static void handleRoot() {
 
   // Lijstje
   h += "<fieldset><legend>Lijstje</legend><label>Stand</label><select name=rot>";
-  for (int r : {0, 90, 180, 270}) h += option(String(r), rotationLabel(r), s.rotation == r);
+  for (int r : {0, 90, 180, 270}) h += option(String(r), esc(rotationName(r)), s.rotation == r);
   h += "</select><div class=hint>Staat het beeld op zijn kop, kies dan dezelfde stand &ldquo;180&deg; gedraaid&rdquo;.</div>";
   h += "<label>Foto's die niet in die stand passen</label><select name=fit>";
   h += option("crop", "bijsnijden zodat het scherm vol is", !s.contain);
@@ -142,9 +160,8 @@ static void handleRoot() {
   h += "</select><label><input type=checkbox name=match value=1" + String(s.onlyMatching ? " checked" : "") +
        "> Liefst foto's in dezelfde stand als het lijstje</label>";
   h += "<label>Nieuwe foto</label><select name=refresh>";
-  const uint32_t refreshes[] = {600, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400};
-  const char *refreshLabels[] = {"elke 10 minuten", "elk half uur", "elk uur", "elke 3 uur",
-                                 "elke 6 uur", "elke 12 uur", "elke dag"};
+  const uint32_t *refreshes = REFRESH_OPTIONS;
+  const char *const *refreshLabels = REFRESH_LABELS;
   bool found = false;
   for (int i = 0; i < 7; i++) {
     found |= s.refreshSeconds == refreshes[i];
@@ -166,6 +183,16 @@ static void handleRoot() {
     h += "<label>" + String(label) + "</label><input name=" + name +
          " type=number step=0.05 min=0 max=3 value=\"" + String(v, 2) + "\"><div class=hint>" + hint + "</div>";
   };
+  h += "<fieldset><legend>Home Assistant (MQTT)</legend><label>Broker</label><input name=mqhost "
+       "placeholder=\"leeg = uit\" value=\"" + esc(s.mqttHost) + "\"><label>Poort</label><input name=mqport "
+       "type=number min=1 max=65535 value=\"" + String(s.mqttPort) + "\"><label>Gebruiker</label><input name=mquser "
+       "autocomplete=off value=\"" + esc(s.mqttUser) + "\"><label>Wachtwoord</label>" + secretField("mqpass", s.mqttPass) +
+       "<div class=hint>Home Assistant vindt de lijst dan vanzelf (MQTT discovery). Status: " + esc(ha::statusText()) +
+       ".</div></fieldset>";
+  h += "<fieldset><legend>Toegang</legend><label>Wachtwoord voor deze pagina</label>" +
+       secretField("webpass", s.webPass) +
+       "<div class=hint>Leeg = geen wachtwoord. Gebruikersnaam: fotolijst. Via het eigen wifipunt van "
+       "de lijst is het nooit nodig.</div></fieldset>";
   h += "<fieldset><legend>Beeld</legend>";
   num("sat", "Verzadiging", s.saturation, "1 = origineel; hoger = kleurrijker");
   num("con", "Contrast", s.contrast, "1 = origineel");
@@ -191,6 +218,7 @@ static void page(const String &title, const String &text) {
 
 static void handleSave() {
   logf("web: POST /save\n");
+  if (!allowed()) return;
   Settings s = *cfg;
   s.wifiSsid = server.arg("ssid");
   s.wifiSsid.trim();
@@ -211,10 +239,25 @@ static void handleSave() {
   s.contrast = server.arg("con").toFloat();
   s.brightness = server.arg("bri").toFloat();
   s.warmth = constrain(server.arg("warm").toFloat(), 0.0f, 0.3f);
+  s.webPass = server.arg("webpass");
+  s.mqttHost = server.arg("mqhost");
+  s.mqttHost.trim();
+  s.mqttPort = constrain(server.arg("mqport").toInt(), 1L, 65535L);
+  s.mqttUser = server.arg("mquser");
+  s.mqttUser.trim();
+  s.mqttPass = server.arg("mqpass");
+  s.hostname = server.arg("host");
+  s.hostname.trim();
+  s.hostname.toLowerCase();
 
   if (!s.immichUrl.startsWith("http://") && !s.immichUrl.startsWith("https://")) {
     logf("web: niet opgeslagen, adres begint niet met http(s)://\n");
     page("Niet opgeslagen", "Het Immich-adres moet met https:// of http:// beginnen.");
+    return;
+  }
+  if (!validHostname(s.hostname)) {
+    page("Niet opgeslagen", "De naam op het netwerk mag alleen kleine letters, cijfers en '-' bevatten "
+                            "(hoogstens 32 tekens, niet beginnen of eindigen met '-').");
     return;
   }
   if (s.wifiSsid.isEmpty() || s.immichKey.isEmpty() || s.immichAlbum.isEmpty()) {
@@ -223,19 +266,64 @@ static void handleSave() {
     page("Niet opgeslagen", "Vul in elk geval het wifi-netwerk, de API-sleutel en het album in.");
     return;
   }
-  saveSettings(s);   // *cfg laten staan: de hoofdtaak gebruikt het misschien; na de herstart geldt het
-  logf("instellingen opgeslagen via de webinterface\n");
+  const Change change = submitSettings(s, "de webinterface");
+  if (change != Change::Restart) {
+    page("Opgeslagen",
+         change == Change::Rerender ? "De huidige foto wordt opnieuw omgezet met de nieuwe instellingen. Het scherm "
+                    "ververst hoogstens eens per 3 minuten (dat spaart het paneel), dus het kan even duren."
+                  : "De nieuwe instellingen gelden vanaf nu.");
+    return;
+  }
   page("Opgeslagen",
        String(status->activity.length() ? "Zodra de lijst klaar is met " + esc(status->activity) + ": " : "") +
        "De fotolijst start opnieuw, maakt verbinding met &ldquo;" + esc(s.wifiSsid) +
            "&rdquo; en haalt een foto op. Dat duurt ongeveer een minuut. Lukt het niet, dan "
            "verschijnen de instructies weer op het scherm.");
-  restartReq = true;
+}
+
+Change submitSettings(const Settings &s, const char *source) {
+  const Settings &o = *cfg;
+  const bool restart = !o.complete() || s.wifiSsid != o.wifiSsid || s.wifiPass != o.wifiPass ||
+                       s.immichUrl != o.immichUrl || s.immichKey != o.immichKey ||
+                       s.immichAlbum != o.immichAlbum || s.lowPower != o.lowPower || s.hostname != o.hostname ||
+                       s.mqttHost != o.mqttHost || s.mqttPort != o.mqttPort || s.mqttUser != o.mqttUser ||
+                       s.mqttPass != o.mqttPass;
+  const bool rerender = s.rotation != o.rotation || s.contain != o.contain || s.saturation != o.saturation ||
+                        s.contrast != o.contrast || s.brightness != o.brightness || s.warmth != o.warmth;
+  saveSettings(s);   // *cfg niet hier aanpassen: de hoofdtaak leest het opnieuw in
+  logf("instellingen opgeslagen via %s (%s)\n", source,
+       restart ? "herstart" : rerender ? "foto opnieuw omzetten" : "zonder herstart");
+  if (restart) {
+    restartReq = true;
+    return Change::Restart;
+  }
+  rerenderReq = rerenderReq || rerender;
+  applyReq = true;
+  return rerender ? Change::Rerender : Change::Apply;
+}
+
+void requestFetch(bool previous) {
+  fetchReq = true;
+  prevReq = previous;
+}
+
+const uint8_t *photoForPublish(size_t &len, uint32_t &version) {
+  len = photoLen;
+  version = photoVersion;
+  return photo;
+}
+
+static void handlePrev() {
+  if (!allowed()) return;
+  requestFetch(true);
+  page("Vorige foto", "De fotolijst haalt de vorige foto nog eens op. Na ongeveer een kwart minuut "
+                      "begint het scherm te verversen.");
 }
 
 static void handleNow() {
-  fetchReq = true;
-  page("Nieuwe foto", "De fotolijst haalt nu een nieuwe foto op. Na ongeveer een halve minuut "
+  if (!allowed()) return;
+  requestFetch(false);
+  page("Nieuwe foto", "De fotolijst haalt nu een nieuwe foto op. Na ongeveer een kwart minuut "
                       "begint het scherm te verversen.");
 }
 
@@ -251,6 +339,7 @@ static void handleNotFound() {
 }
 
 static void handlePhoto() {
+  if (!allowed()) return;
   if (!photo) {
     server.send(404, "text/plain", "geen foto");
     return;
@@ -265,6 +354,7 @@ static void task(void *) {
     if (apOn) dns.processNextRequest();
     server.handleClient();
     xSemaphoreGive(mutex);
+    ha::loop();   // MQTT: neemt zelf de lock waar nodig
     vTaskDelay(pdMS_TO_TICKS(5));
   }
 }
@@ -291,9 +381,11 @@ void begin(Settings *settings, Status *st) {
   server.on("/photo.jpg", HTTP_GET, handlePhoto);
   server.on("/save", HTTP_POST, handleSave);
   server.on("/now", HTTP_POST, handleNow);
+  server.on("/prev", HTTP_POST, handlePrev);
   server.onNotFound(handleNotFound);
   Network.begin();   // lwIP moet draaien voordat de server een socket opent
   server.begin();
+  ha::begin(settings, st);
   xTaskCreatePinnedToCore(task, "web", 8192, nullptr, 1, nullptr, 0);
 }
 
@@ -327,9 +419,22 @@ bool takeRestartRequest() {
   return r;
 }
 
-bool takeFetchRequest() {
+bool takeApplyRequest(bool &rerender) {
+  if (!applyReq) return false;
+  rerender = rerenderReq;
+  applyReq = rerenderReq = false;
+  return true;
+}
+
+const uint8_t *photoData(size_t &len) {
+  len = photoLen;
+  return photo;
+}
+
+bool takeFetchRequest(bool &previous) {
   bool r = fetchReq;
-  fetchReq = false;
+  previous = prevReq;
+  fetchReq = prevReq = false;
   return r;
 }
 

@@ -15,6 +15,7 @@
 #include <esp_sleep.h>
 
 #include "board.h"
+#include "ha.h"
 #include "log.h"
 #include "panel.h"
 #include "photos.h"
@@ -32,10 +33,16 @@ static uint8_t *frame = nullptr;
 static img::Target target;
 
 static uint32_t nextFetch = 0;          // millis() van de volgende ophaalbeurt
+static uint32_t lastRefresh = 0;        // millis() van de laatste schermverversing (0 = nog niet)
+static bool rerenderPending = false;
+static uint32_t sleepAfter = 0;         // zuinig: millis() vanaf wanneer de lijst mag slapen (0 = niet)    // huidige foto opnieuw omzetten (nieuwe beeldinstellingen)
+static constexpr uint32_t MIN_REFRESH_MS = 180000;   // advies paneelfabrikant: max. 1x per 3 min
 static bool fetchNow = false;
+static bool previousNow = false;        // bij de volgende beurt de vorige foto i.p.v. een nieuwe
 static bool setupMode = false;
 static uint32_t setupUntil = 0;         // 0 = blijft open tot de instellingen compleet zijn
-RTC_DATA_ATTR static bool photoShown = false;   // staat er een foto (en geen tekstscherm)?
+RTC_DATA_ATTR static bool photoShown = false;         // staat er een foto (en geen tekstscherm)?
+RTC_DATA_ATTR static bool wifiProblemShown = false;   // instructies na een wifistoring al getoond?
 
 // ------------------------------------------------------------ hulpjes
 
@@ -54,10 +61,21 @@ static float batteryVolts() {
   return mv / 8 * 2 / 1000.0f;   // deler 1:2 (schatting)
 }
 
-static bool buttonPressed() {
-  for (int pin : BUTTON_PINS)
-    if (pin >= 0 && digitalRead(pin) == LOW) return true;
-  return false;
+// Ingedrukte knop (GPIO) of -1. Wacht tot hij weer losgelaten is (max. 2 s), tegen dender.
+static int pressedButton() {
+  for (int pin : BUTTON_PINS) {
+    if (pin < 0 || digitalRead(pin) != LOW) continue;
+    delay(30);
+    if (digitalRead(pin) != LOW) continue;
+    uint32_t t = millis();
+    while (digitalRead(pin) == LOW && millis() - t < 2000) delay(10);
+    return pin;
+  }
+  return -1;
+}
+
+static const char *buttonName(int pin) {
+  return pin == BUTTON_NEW ? "nieuwe foto" : pin == BUTTON_PREV ? "vorige foto" : pin == BUTTON_SETUP ? "instellen" : "?";
 }
 
 static bool connectWifi() {
@@ -65,7 +83,7 @@ static bool connectWifi() {
   if (settings.wifiSsid.isEmpty()) return false;
   logf("WiFi verbinden met '%s'...\n", settings.wifiSsid.c_str());
   WiFi.mode(webui::accessPointActive() ? WIFI_AP_STA : WIFI_STA);
-  WiFi.setHostname("fotolijst");
+  WiFi.setHostname(settings.hostname.c_str());
   WiFi.begin(settings.wifiSsid.c_str(), settings.wifiPass.c_str());
   uint32_t t = millis();
   while (WiFi.status() != WL_CONNECTED) {
@@ -76,7 +94,7 @@ static bool connectWifi() {
     delay(100);
   }
   logf("WiFi ok, ip %s\n", WiFi.localIP().toString().c_str());
-  if (!settings.lowPower) MDNS.begin("fotolijst");
+  if (!settings.lowPower && MDNS.begin(settings.hostname.c_str())) MDNS.addService("http", "tcp", 80);
   return true;
 }
 
@@ -90,6 +108,7 @@ static void setActivity(const char *what) {
 static bool showFrame() {
   setActivity("scherm verversen");
   bool ok = panel::show(frame);
+  lastRefresh = millis() | 1;
   setActivity("");
   return ok;
 }
@@ -131,7 +150,7 @@ static void sleepUntilNext(uint32_t seconds) {
 }
 
 // Eén ophaalbeurt; geeft het aantal seconden tot de volgende terug.
-static uint32_t update() {
+static uint32_t update(bool previous = false) {
   const float volts = batteryVolts();
   webui::lock();
   status.batteryVolts = volts;
@@ -139,13 +158,20 @@ static uint32_t update() {
   setActivity("verbinden met wifi");
   if (!connectWifi()) {
     setActivity("");
-    enterSetup("Kan geen verbinding maken met wifi-netwerk '" + settings.wifiSsid + "'.",
-               SETUP_TIMEOUT_MS);
+    // Eén keer de instructies (en 10 minuten het wifipunt); daarna stil opnieuw proberen, zodat
+    // de lijst bij een langere storing niet steeds ververst en in de zuinige stand blijft slapen.
+    // Met de instellen-knop komt het wifipunt altijd terug.
+    if (!wifiProblemShown) {
+      wifiProblemShown = true;
+      enterSetup("Kan geen verbinding maken met wifi-netwerk '" + settings.wifiSsid + "'.", SETUP_TIMEOUT_MS);
+    }
     return RETRY_SECONDS;
   }
+  wifiProblemShown = false;
   uint32_t t = millis();
   webui::dropPhoto();   // geheugen vrijmaken voor de nieuwe download
-  photos::Result r = photos::fetchFrame(settings, frame, setActivity);
+  photos::Result r = previous ? photos::fetchPrevious(settings, frame, setActivity)
+                              : photos::fetchFrame(settings, frame, setActivity);
   webui::publishPhoto(r.jpeg, r.jpegLen);
   logf("%s: %s (%lu ms)\n", r.ok ? "opgehaald" : "ERR", r.message.c_str(), (unsigned long)(millis() - t));
   webui::lock();
@@ -226,17 +252,24 @@ void setup() {
   panel::begin();
   webui::begin(&settings, &status);
 
-  const bool buttonWake = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1;
+  int wakeButton = -1;
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1) {
+    const uint64_t mask = esp_sleep_get_ext1_wakeup_status();
+    for (int pin : BUTTON_PINS)
+      if (pin >= 0 && (mask >> pin) & 1) wakeButton = pin;
+    logf("gewekt door knop GPIO %d (%s)\n", wakeButton, buttonName(wakeButton));
+  }
   logf("instellingen: wifi '%s', album '%s', elke %lu s, stand %d, %s\n", settings.wifiSsid.c_str(),
        settings.immichAlbum.c_str(), (unsigned long)settings.refreshSeconds, settings.rotation,
        settings.lowPower ? "zuinig" : "altijd aan");
 
   if (!settings.complete()) {
     enterSetup("Nog niet ingesteld.", 0);
-  } else if (buttonWake) {
+  } else if (wakeButton == BUTTON_SETUP) {
     connectWifi();   // zodat ook het adres op het thuisnetwerk getoond kan worden
     enterSetup("Instellingen geopend met de knop.", SETUP_TIMEOUT_MS);
   } else {
+    previousNow = wakeButton == BUTTON_PREV;
     fetchNow = true;
   }
 }
@@ -252,7 +285,38 @@ void loop() {
     delay(1500);   // antwoord nog laten versturen
     ESP.restart();
   }
-  if (webui::takeFetchRequest()) fetchNow = true;
+  if (bool prev; webui::takeFetchRequest(prev)) {
+    fetchNow = true;
+    previousNow = prev;
+  }
+
+  bool rerender;
+  if (webui::takeApplyRequest(rerender)) {
+    webui::lock();
+    settings = loadSettings();
+    webui::unlock();
+    target.rotation = settings.rotation;
+    logf("instellingen opnieuw ingelezen\n");
+    const uint32_t soonest = millis() + settings.refreshSeconds * 1000UL;
+    if ((int32_t)(nextFetch - soonest) > 0) nextFetch = soonest;   // korter interval: meteen gelden
+    if (rerender && photoShown) {
+      rerenderPending = true;
+      if (lastRefresh && millis() - lastRefresh < MIN_REFRESH_MS) setActivity("wachten tot het scherm weer mag verversen");
+    }
+  }
+  if (rerenderPending && !setupMode && (!lastRefresh || millis() - lastRefresh >= MIN_REFRESH_MS)) {
+    rerenderPending = false;
+    size_t len;
+    const uint8_t *jpeg = webui::photoData(len);
+    String err;
+    setActivity("foto opnieuw omzetten");
+    if (jpeg && photos::renderJpeg(settings, jpeg, len, frame, err)) {
+      showFrame();
+    } else {
+      setActivity("");
+      fetchNow = true;   // geen foto meer in het geheugen: dan maar een nieuwe
+    }
+  }
 
   if (setupMode) {
     if (setupUntil && (int32_t)(millis() - setupUntil) >= 0 && settings.complete()) leaveSetup();
@@ -260,18 +324,35 @@ void loop() {
       delay(5);
       return;
     }
-  } else if (buttonPressed()) {
-    enterSetup("Instellingen geopend met de knop.", SETUP_TIMEOUT_MS);
-    return;
+  } else if (int pin = pressedButton(); pin >= 0) {
+    logf("knop GPIO %d (%s)\n", pin, buttonName(pin));
+    if (pin == BUTTON_SETUP) {
+      enterSetup("Instellingen geopend met de knop.", SETUP_TIMEOUT_MS);
+      return;
+    }
+    fetchNow = true;
+    previousNow = pin == BUTTON_PREV;
   }
 
   if (fetchNow || (int32_t)(millis() - nextFetch) >= 0) {
     fetchNow = false;
     if (setupMode) leaveSetup();
     fetchNow = false;
-    uint32_t wait = update();
-    if (settings.lowPower && !setupMode) sleepUntilNext(wait);
+    const bool previous = previousNow;
+    previousNow = false;
+    uint32_t wait = update(previous);
     nextFetch = millis() + wait * 1000UL;
+    // Zuinig: nog even wakker blijven zodat MQTT de status en foto kan versturen en
+    // opdrachten kan ophalen die klaarlagen; daarna slapen tot de volgende foto.
+    if (settings.lowPower && !setupMode) sleepAfter = millis() | 1;
+  }
+  if (sleepAfter && !setupMode && !fetchNow && !rerenderPending) {
+    const uint32_t awake = millis() - sleepAfter;
+    if ((ha::settled() && awake > 500) || awake > 20000) {
+      sleepAfter = 0;
+      const int32_t left = (int32_t)(nextFetch - millis());
+      sleepUntilNext(left > 1000 ? left / 1000 : 1);
+    }
   }
   delay(5);
 }

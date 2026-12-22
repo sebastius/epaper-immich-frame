@@ -10,7 +10,9 @@ base, two builds: `ee02_13in3` (Seeed XIAO EE02 + 13.3" Spectra 6) and `s3_5in65
 ```mermaid
 flowchart LR
     phone([Phone / browser]) -- HTTP --> webui
+    hass([Home Assistant]) -- MQTT --> ha
     main[main.cpp] --> webui --> settings[(settings<br/>NVS)]
+    webui --> ha
     main --> photos -- HTTPS --> immich[(Immich)]
     photos --> imaging
     main --> screen --> imaging
@@ -19,9 +21,10 @@ flowchart LR
 ```
 
 `board.h` picks the pins, panel size and palette for the build; `log` is used by all
-modules. The web page runs in its own FreeRTOS task, so it keeps answering while the
-main loop downloads, converts or refreshes. The two share the status (and the JPEG shown
-on the page) under a mutex.
+modules. The web page and MQTT run in their own FreeRTOS task, so they keep answering
+while the main loop downloads, converts or refreshes. The two tasks share the status
+(and the JPEG shown on the page) under a mutex; requests from the page, the buttons and
+MQTT become flags that the main loop picks up.
 
 ## Main loop
 
@@ -30,8 +33,8 @@ flowchart TD
     A([Power on / wake]) --> B[Load settings from NVS]
     B --> C{Complete?}
     C -- no --> S1
-    C -- "yes, woken by a button" --> S1
-    C -- yes --> F
+    C -- "yes, woken by KEY3" --> S1
+    C -- "yes (timer, KEY1, KEY2)" --> F
 
     S1["Setup mode: own WiFi network Fotolijst-XXXX,<br/>instructions + QR codes on the screen"] --> S2{Saved on the web page?}
     S2 -- yes --> R[Restart with the new settings] --> A
@@ -46,10 +49,11 @@ flowchart TD
     K -- yes --> D[Decode, crop or fit, colour, dither]
     D --> P[Refresh panel]
     P --> Q{Power mode}
-    Q -- always on --> W["Wait for the next photo;<br/>web page on the home network,<br/>button opens setup"] --> F
-    Q -- low power --> Z[Deep sleep until the next photo or a button] --> A
+    Q -- always on --> W["Wait for the next photo;<br/>web page and MQTT on the home network,<br/>KEY1/KEY2 new or previous photo, KEY3 setup,<br/>image settings: re-convert the same photo"] --> F
+    Q -- low power --> Y["Stay awake until MQTT has sent the state<br/>and picked up waiting commands (max. 20 s)"] --> Z[Deep sleep until the next photo or a button] --> A
 
-    F -- no WiFi --> S1
+    F -- "no WiFi (first time)" --> S1
+    F -- "no WiFi (again)" --> X
     G -- not found --> X
     K -- "WebP or broken" --> X
     X["Keep the current photo<br/>(or show the error), retry in 5 min"] --> Q
@@ -66,14 +70,15 @@ flowchart TD
 
 | File | What it does |
 |---|---|
-| `main.cpp` | Entry point and state machine: setup mode (own WiFi network + instructions on the screen), the fetch → show cycle, always-on vs. low-power (deep sleep with timer and button wake-up), the WiFi connection, battery voltage, and serial commands (`NOW`, `IMG0` + raw frame). |
-| `board.h` | Per-build constants: pins, panel size, buttons, battery, palette, board name. Selected by `-DBOARD_XIAO_EE02` or `-DBOARD_S3_DEVKIT_5IN65` in `platformio.ini`. |
+| `main.cpp` | Entry point and state machine: setup mode (own WiFi network + instructions on the screen), the fetch → show cycle, new/previous photo, re-converting after image-setting changes (at most once per 3 minutes), the buttons (also as wake-up source), always-on vs. low-power (deep sleep, waiting for MQTT first), the WiFi connection and host name, battery voltage, and serial commands (`NOW`, `IMG0` + raw frame). |
+| `board.h` | Per-build constants: pins, panel size, buttons (KEY1–3 and their functions), battery, palette, board name. Selected by `-DBOARD_XIAO_EE02` or `-DBOARD_S3_DEVKIT_5IN65` in `platformio.ini`. |
 | `palettes.h` | Panel colours as RGB plus the panel's colour code: the measured 7-colour ACeP palette and the (estimated) Spectra 6 palette. |
-| `settings.h/.cpp` | The `Settings` struct (WiFi, Immich, interval, rotation, fit, power mode, image tuning), stored in NVS. Also generates the setup network's password once and the network name `Fotolijst-XXXX` (from the MAC address). |
-| `webui.h/.cpp` | The web page (Dutch) in its own task: status with the current photo (the JPEG that was downloaded from Immich, kept in PSRAM), the settings form with show/hide buttons on secret fields, *new photo now*, and the setup network with a captive-portal DNS. |
+| `settings.h/.cpp` | The `Settings` struct (WiFi, host name, Immich, interval, rotation, fit, power mode, image tuning, MQTT, page password), stored in NVS. Also the choice lists shared by the page and Home Assistant, the setup network's password (generated once) and its name `Fotolijst-XXXX` (from the MAC address). |
+| `webui.h/.cpp` | The web page (Dutch) in its own task: status with the current photo (the JPEG that was downloaded from Immich, kept in PSRAM), the settings form with show/hide buttons on secret fields, *new / previous photo*, the optional page password (not needed through the setup network), and the setup network with a captive-portal DNS. `submitSettings` decides whether a change needs a restart, a re-convert or nothing, for the page and MQTT alike. |
+| `ha.h/.cpp` | Home Assistant over MQTT (PubSubClient), run from the web task: one device-discovery message with buttons, sensors, the image and the settings; a retained state JSON; the photo as a retained JPEG (with a hand-built PUBLISH header, since PubSubClient can't send over 64 KB); incoming commands and settings, cleared once handled. Resolves `.local` broker names over mDNS. |
 | `screen.h/.cpp` | Text screens drawn straight into the frame with Adafruit GFX fonts: the setup instructions with two QR codes (join the network, open the page) and error messages. |
-| `photos.h/.cpp` | Talks to Immich: finds the album by name (own and shared albums), gets candidates from `/api/search/random` (falls back to the album's asset list on older Immich versions), prefers photos it hasn't shown recently (list kept in RTC memory across deep sleep) and that match the frame's orientation, downloads `/api/assets/{id}/thumbnail?size=preview`, and runs it through `imaging`. HTTPS uses the built-in CA bundle. Rejects WebP previews with a clear message. |
-| `imaging.h/.cpp` | The image pipeline, platform-independent so it also builds on a PC. Decodes the JPEG with JPEGDEC (scaled down while decoding when possible), then in one streaming pass per row: crops (fill) or letterboxes in white (contain), resizes by area averaging, applies saturation/contrast/brightness/warmth with Pillow's formulas, and Floyd–Steinberg-dithers against the panel palette. Writes into the packed 4-bit frame in any of four rotations. |
+| `photos.h/.cpp` | Talks to Immich: finds the album by name (own and shared albums), gets candidates from `/api/search/random` (falls back to the album's asset list on older Immich versions), prefers photos it hasn't shown recently (list kept in RTC memory across deep sleep, also used for *previous photo*) and that match the frame's orientation, downloads `/api/assets/{id}/thumbnail?size=preview`, and runs it through `imaging` (`renderJpeg`, also used to re-convert). HTTPS uses the built-in CA bundle. Rejects WebP previews with a clear message. |
+| `imaging.h/.cpp` | The image pipeline, platform-independent so it also builds on a PC. Decodes the JPEG with JPEGDEC (scaled down while decoding when possible), then in one streaming pass per row, in integer arithmetic: crops (fill) or letterboxes in white (contain), resizes by area averaging, applies saturation (Pillow's formula) and contrast/brightness/warmth (one lookup table per channel), and Floyd–Steinberg-dithers against the panel palette. Writes into the packed 4-bit frame in any of four rotations. |
 | `red_jpeg.h` | A tiny solid-red JPEG. `imaging` decodes it once per scale to find out whether JPEGDEC swaps red and blue on that code path. |
 | `panel.h` | Common panel interface: `begin()` and `show(frame)` (refresh, then sleep). |
 | `panel_t133a01.cpp` | Driver for the 13.3" Spectra 6 (T133A01): panel power, reset, the init sequence from Seeed_GFX2 (MIT), and the two controllers (CS for the left 600 columns, CS2 for the right). |
@@ -84,7 +89,7 @@ flowchart TD
 
 | File | What it does |
 |---|---|
-| `platformio.ini` | The two builds. Both: octal PSRAM, 16 MB flash, and the flags that keep JPEGDEC on its plain C path (its S3 SIMD code needs esp-dsp headers that aren't on the include path). The EE02 uses the `XIAO_ESP32S3_Plus` variant and USB-CDC on boot. |
+| `platformio.ini` | The two builds. Both: `-O2` (the platform defaults to `-O0`), octal PSRAM, 16 MB flash, and the flags that keep JPEGDEC on its plain C path (its S3 SIMD code needs esp-dsp headers that aren't on the include path). The EE02 uses the `XIAO_ESP32S3_Plus` variant and USB-CDC on boot. |
 | `test/host/imaging_test.cpp` | Runs `imaging` on a PC: decodes a JPEG, writes a preview (PPM) and the raw frame, for either palette, rotation and fit. |
 | `test/host/build.sh` | Builds that test with `g++` against the JPEGDEC sources PlatformIO downloaded (`pio pkg install` first). |
 
@@ -94,7 +99,7 @@ flowchart TD
 |---|---|---|
 | Downloaded JPEG (kept afterwards for the web page) | PSRAM | ~0.2–0.5 MB |
 | Decoded photo (1440×1920 RGB565) | PSRAM | 5.5 MB |
-| Dithering error rows, resize tables | internal RAM | ~45 KB |
+| Dithering error rows, resize and lookup tables | internal RAM | ~28 KB |
 | Frame for the panel | PSRAM | 960 KB |
 
 The previous JPEG is freed before a new download, because the decoded photo, the new
