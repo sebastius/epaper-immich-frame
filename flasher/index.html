@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fotolijst flashen</title>
+<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+<style>
+body{font-family:system-ui,sans-serif;max-width:40em;margin:2em auto;padding:0 1em;color:#222;line-height:1.5}
+.board{border:1px solid #ccc;border-radius:8px;padding:.5em 1em;margin:1em 0}
+.hint{color:#666;font-size:.9em}
+</style>
+</head>
+<body>
+<h1>Fotolijst flashen</h1>
+<p>Zet de firmware van <a href="https://github.com/sebastius/epaper-immich-frame">epaper-immich-frame</a>
+rechtstreeks vanuit je browser op de lijst. Dat werkt in Chrome en Edge op een computer (Web Serial).</p>
+<ol>
+<li>Sluit de lijst met een USB-kabel aan.</li>
+<li>Kies hieronder je bordje en dan de seriële poort van de lijst.</li>
+<li>Bij een eerste installatie mag je het geheugen wissen; bij een update niet, dan blijven je
+instellingen staan.</li>
+</ol>
+
+<div class="board">
+<h2>XIAO EE02 + 13,3" Spectra 6</h2>
+<esp-web-install-button manifest="manifest-ee02_13in3.json"></esp-web-install-button>
+</div>
+
+<div class="board">
+<h2>ESP32-S3 devkit + Waveshare 5,65" ACeP</h2>
+<esp-web-install-button manifest="manifest-s3_5in65.json"></esp-web-install-button>
+<p class="hint">Gebruik de USB-poort van de ESP32-S3 zelf (niet die van de USB-serieelchip), of houd
+BOOT ingedrukt tijdens het aansluiten als hij niet gevonden wordt.</p>
+</div>
+
+<p>Daarna verschijnen de instructies op het scherm: verbind met het wifipunt van de lijst en
+vul je wifi en Immich in. Latere updates kunnen ook via de lijst zelf (webpagina of Home Assistant).</p>
+</body>
+</html>

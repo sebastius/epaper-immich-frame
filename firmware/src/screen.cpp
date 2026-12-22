@@ -184,4 +184,48 @@ void drawMessage(const img::Target &t, uint8_t *frame, const String &title, cons
   }
 }
 
+// De lettertypes hebben alleen ASCII: "Zürich" -> "Zurich", "°" eruit.
+static String ascii(const String &in) {
+  static const char *const from[] = {"á", "à", "â", "ä", "ã", "å", "é", "è", "ê", "ë", "í", "ì", "î", "ï", "ó",
+                                     "ò", "ô", "ö", "õ", "ø", "ú", "ù", "û", "ü", "ç", "ñ", "ß", "Á", "À", "Ä",
+                                     "É", "È", "Ö", "Ü", "Ø", "Å", "æ", "Æ", "ł", "š", "ž", "č", "ř"};
+  static const char *const to[] = {"a", "a", "a", "a", "a", "a", "e", "e", "e", "e", "i", "i", "i", "i", "o",
+                                   "o", "o", "o", "o", "o", "u", "u", "u", "u", "c", "n", "ss", "A", "A", "A",
+                                   "E", "E", "O", "U", "O", "A", "ae", "AE", "l", "s", "z", "c", "r"};
+  String s = in;
+  for (size_t i = 0; i < sizeof from / sizeof from[0]; i++) s.replace(from[i], to[i]);
+  String o;
+  for (char c : s)
+    if ((unsigned char)c >= 32 && (unsigned char)c < 127) o += c;
+  return o;
+}
+
+// Tekst in een wit vlakje; alignRight: tegen de rechterkant.
+static void label(FrameGfx &g, const String &text, int edgeX, int baseY, bool alignRight, const GFXfont *font,
+                  int color, int pad) {
+  g.setFont(font);
+  int16_t bx, by;
+  uint16_t bw, bh;
+  g.getTextBounds(text, 0, 0, &bx, &by, &bw, &bh);
+  const int boxW = bw + 2 * pad, boxH = font->yAdvance + pad;
+  const int x = alignRight ? edgeX - boxW : edgeX;
+  const int y = baseY - boxH;
+  g.fillRoundRect(x, y, boxW, boxH, pad, 1 /* wit */);
+  g.setTextColor(color);
+  g.setCursor(x + pad - bx, y + pad / 2 + font->yAdvance * 3 / 4);
+  g.print(text);
+}
+
+void drawOverlay(const img::Target &t, uint8_t *frame, const String &caption, const String &warning) {
+  if (caption.isEmpty() && warning.isEmpty()) return;
+  int w, h;
+  img::viewSize(t, w, h);
+  FrameGfx g(t, frame, w, h);
+  const bool big = min(w, h) >= 900;
+  const GFXfont *font = big ? &FreeSans18pt7b : &FreeSans9pt7b;
+  const int margin = big ? 24 : 8, pad = big ? 14 : 6;
+  if (caption.length()) label(g, ascii(caption), margin, h - margin, false, font, 0, pad);
+  if (warning.length()) label(g, ascii(warning), w - margin, h - margin, true, font, closest(t, 200, 30, 30), pad);
+}
+
 }  // namespace screen

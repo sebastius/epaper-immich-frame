@@ -18,14 +18,16 @@
 #include "board.h"
 #include "ha.h"
 #include "log.h"
+#include "ota.h"
 #include "panel.h"
 #include "photos.h"
+#include "schedule.h"
 #include "screen.h"
 #include "settings.h"
+#include "version.h"
 #include "webui.h"
 
 static constexpr uint32_t SETUP_TIMEOUT_MS = 10 * 60 * 1000UL;   // wifipunt na een knop/fout
-static constexpr uint32_t RETRY_SECONDS = 300;                    // na een mislukte ophaalbeurt
 static constexpr uint32_t WIFI_TIMEOUT_MS = 30000;
 
 static Settings settings;
@@ -44,6 +46,10 @@ static bool setupMode = false;
 static uint32_t setupUntil = 0;         // 0 = blijft open tot de instellingen compleet zijn
 RTC_DATA_ATTR static bool photoShown = false;         // staat er een foto (en geen tekstscherm)?
 RTC_DATA_ATTR static bool wifiProblemShown = false;   // instructies na een wifistoring al getoond?
+RTC_DATA_ATTR static long lastCleanDay = -1;          // dag van de laatste witte verversing
+RTC_DATA_ATTR static long lastOtaDay = -1;            // dag waarop voor het laatst updates gezocht zijn
+static bool otaCheckedThisBoot = false;
+static photos::Meta currentMeta;        // gegevens van de foto op het scherm
 
 // ------------------------------------------------------------ hulpjes
 
@@ -60,6 +66,17 @@ static float batteryVolts() {
   for (int i = 0; i < 8; i++) mv += analogReadMilliVolts(PIN_BAT_ADC);
   digitalWrite(PIN_BAT_ADC_EN, LOW);
   return mv / 8 * 2 / 1000.0f;   // deler 1:2 (schatting)
+}
+
+// Ruwe schatting voor een Li-ion-cel (rust, kamertemperatuur); -1 zonder meting.
+static int batteryPercent(float v) {
+  if (v <= 0.5f) return -1;
+  static const float volts[] = {3.30f, 3.50f, 3.60f, 3.70f, 3.80f, 3.90f, 4.00f, 4.10f, 4.20f};
+  static const int pct[] = {0, 5, 15, 30, 50, 65, 80, 90, 100};
+  if (v <= volts[0]) return 0;
+  for (int i = 1; i < 9; i++)
+    if (v < volts[i]) return pct[i - 1] + (int)((v - volts[i - 1]) / (volts[i] - volts[i - 1]) * (pct[i] - pct[i - 1]));
+  return 100;
 }
 
 // Ingedrukte knop (GPIO) of -1. Wacht tot hij weer losgelaten is (max. 2 s), tegen dender.
@@ -96,6 +113,7 @@ static bool connectWifi() {
     delay(100);
   }
   logf("WiFi ok, ip %s\n", WiFi.localIP().toString().c_str());
+  schedule::begin(settings);   // klok gelijkzetten (NTP) in de ingestelde tijdzone
   if (!settings.lowPower && MDNS.begin(settings.hostname.c_str())) MDNS.addService("http", "tcp", 80);
   return true;
 }
@@ -113,6 +131,25 @@ static bool showFrame() {
   lastRefresh = millis() | 1;
   setActivity("");
   return ok;
+}
+
+// Onderschrift en accumelding over de foto heen (in `t`/`f`: het paneel of een voorbeeld).
+static void decorate(const Settings &s, const img::Target &t, uint8_t *f) {
+  webui::lock();
+  const int pct = status.batteryPercent;
+  webui::unlock();
+  const bool lowBat = HAS_BATTERY && s.lowBatWarn && pct >= 0 && pct <= 10;
+  screen::drawOverlay(t, f, photos::captionText(currentMeta, s.caption), lowBat ? "Accu bijna leeg" : "");
+}
+
+// Eens per dag (als dat aan staat) eerst wit verversen, tegen spookbeelden.
+static void cleanIfDue() {
+  const long day = schedule::dayNumber();
+  if (!settings.cleanDaily || day < 0 || day == lastCleanDay) return;
+  lastCleanDay = day;
+  setActivity("scherm schoonmaken (wit)");
+  logf("scherm eerst wit verversen\n");
+  panel::clear();
 }
 
 // ------------------------------------------------------------ toestanden
@@ -156,6 +193,7 @@ static uint32_t update(bool previous = false) {
   const float volts = batteryVolts();
   webui::lock();
   status.batteryVolts = volts;
+  status.batteryPercent = batteryPercent(volts);
   webui::unlock();
   setActivity("verbinden met wifi");
   if (!connectWifi()) {
@@ -167,7 +205,7 @@ static uint32_t update(bool previous = false) {
       wifiProblemShown = true;
       enterSetup("Kan geen verbinding maken met wifi-netwerk '" + settings.wifiSsid + "'.", SETUP_TIMEOUT_MS);
     }
-    return RETRY_SECONDS;
+    return schedule::secondsUntilRetry(settings);
   }
   wifiProblemShown = false;
   uint32_t t = millis();
@@ -181,13 +219,18 @@ static uint32_t update(bool previous = false) {
   status.lastOk = r.ok;
   status.lastMillis = millis();
   status.activity = "";
+  status.warning = r.warning;
   if (r.ok) {
-    status.photoId = r.id;
-    status.photoName = r.name;
-    status.photoDate = r.date;
+    status.photoId = r.meta.id;
+    status.photoName = r.meta.name;
+    status.photoDate = r.meta.date;
   }
   webui::unlock();
+  if (r.warning.length()) logf("let op: %s\n", r.warning.c_str());
   if (r.ok) {
+    currentMeta = r.meta;
+    decorate(settings, target, frame);
+    cleanIfDue();
     photoShown = showFrame();
   } else if (!photoShown) {
     // Er staat nog geen foto: laat zien wat er mis is en waar je het oplost.
@@ -195,7 +238,18 @@ static uint32_t update(bool previous = false) {
                         settings.lowPower ? "" : lanUrl());
     showFrame();
   }
-  return r.ok ? r.sleepSeconds : RETRY_SECONDS;
+  return r.ok ? schedule::secondsUntilNext(settings) : schedule::secondsUntilRetry(settings);
+}
+
+// Volgende automatische beurt over `seconds` (en laten zien op de pagina).
+static void planNext(uint32_t seconds) {
+  nextFetch = millis() + seconds * 1000UL;
+  webui::lock();
+  status.nextAt = schedule::timeValid() ? time(nullptr) + seconds : 0;
+  status.held = settings.hold;
+  webui::unlock();
+  logf("volgende foto %s\n", settings.hold ? "pas na loslaten (vastgehouden)"
+                                           : ("over " + String(seconds / 60) + " min").c_str());
 }
 
 // ------------------------------------------------------------ serieel testbeeld
@@ -251,6 +305,141 @@ static void handleSerial() {
   nextFetch = millis() + 600000UL;   // testbeeld 10 minuten laten staan
 }
 
+// ------------------------------------------------------------ updates
+
+static void setUpdateState(const String &text) {
+  webui::lock();
+  status.updateState = text;
+  webui::unlock();
+}
+
+static void installUpdate(const String &url) {
+  if (url.isEmpty()) {
+    setUpdateState("geen bestand voor dit bordje bij deze release");
+    return;
+  }
+  setActivity("update installeren");
+  String err;
+  ota::install(url, err, [](int pct) {
+    static char b[32];
+    snprintf(b, sizeof b, "installeren: %d%%", pct);
+    setUpdateState(b);
+  });
+  setActivity("");
+  logf("ERR update: %s\n", err.c_str());
+  setUpdateState("mislukt: " + err);
+}
+
+static String latestBinUrl;
+
+// Zoekt op GitHub; installeert meteen als dat zo ingesteld is (of `install`).
+static void checkUpdates(bool install) {
+  if (WiFi.status() != WL_CONNECTED) {
+    setUpdateState("geen wifi");
+    return;
+  }
+  setActivity("updates zoeken");
+  ota::Release r;
+  String err;
+  const bool ok = ota::latest(r, err);
+  setActivity("");
+  otaCheckedThisBoot = true;
+  lastOtaDay = schedule::dayNumber();
+  webui::lock();
+  if (ok) {
+    status.updateLatest = r.version;
+    status.updatePage = r.page;
+    status.updateAvailable = ota::newer(r.version, FW_VERSION) && r.binUrl.length();
+    status.updateState = status.updateAvailable ? "nieuwe versie beschikbaar" : "dit is de nieuwste versie";
+  } else {
+    status.updateState = err;
+  }
+  const bool available = status.updateAvailable;
+  webui::unlock();
+  latestBinUrl = ok ? r.binUrl : "";
+  logf("updates: %s\n", ok ? (r.version + (available ? " (nieuwer)" : " (niet nieuwer)")).c_str() : err.c_str());
+  if (available && (install || settings.otaMode == 2)) installUpdate(latestBinUrl);
+}
+
+static void checkUpdatesIfDue() {
+  if (settings.otaMode == 0 || setupMode || WiFi.status() != WL_CONNECTED) return;
+  const long day = schedule::dayNumber();
+  if (day >= 0 ? day != lastOtaDay : !otaCheckedThisBoot) checkUpdates(false);
+}
+
+// ------------------------------------------------------------ opdrachten
+
+static void handleActions() {
+  const uint8_t a = webui::takeActions();
+  if (a & webui::NEVER_SHOW) {
+    webui::lock();
+    const String id = status.photoId;
+    webui::unlock();
+    String msg;
+    if (photos::neverShow(settings, id, msg)) fetchNow = true;
+    logf("nooit meer tonen: %s\n", msg.c_str());
+    webui::lock();
+    status.lastResult = msg;
+    webui::unlock();
+  }
+  if (a & webui::OTA_CHECK) checkUpdates(false);
+  if (a & webui::OTA_INSTALL) {
+    if (latestBinUrl.isEmpty()) checkUpdates(true);
+    else installUpdate(latestBinUrl);
+  }
+}
+
+// Voorbeeld voor de webpagina: de huidige foto met andere instellingen, als 4-bit BMP in
+// kijkrichting (het grote paneel op halve grootte, dat scheelt geheugen en tijd).
+static void makePreview(const Settings &ps) {
+  size_t len;
+  const uint8_t *jpeg = webui::photoData(len);
+  if (!jpeg) {
+    webui::publishPreview(nullptr, 0, "er staat geen foto op het scherm");
+    return;
+  }
+  int vw, vh;
+  img::viewSize(img::Target{PANEL_W, PANEL_H, ps.rotation, PALETTE, PALETTE_N}, vw, vh);
+  const int div = min(vw, vh) >= 900 ? 2 : 1;
+  const int pw = vw / div & ~1, ph = vh / div;
+  const img::Target pt{pw, ph, 0, PALETTE, PALETTE_N};
+  const size_t stride = pw / 2, rowBytes = (stride + 3) & ~(size_t)3;
+  const size_t header = 14 + 40 + 16 * 4, total = header + rowBytes * ph;
+  uint8_t *bmp = (uint8_t *)heap_caps_calloc(1, total, MALLOC_CAP_SPIRAM);
+  uint8_t *pf = (uint8_t *)heap_caps_malloc(stride * ph, MALLOC_CAP_SPIRAM);
+  String err;
+  if (!bmp || !pf) {
+    err = "geen geheugen voor het voorbeeld";
+  } else if (photos::renderJpeg(ps, jpeg, len, &currentMeta, pf, err, &pt)) {
+    decorate(ps, pt, pf);
+    auto le = [&](size_t at, uint32_t v, int n) {
+      for (int i = 0; i < n; i++) bmp[at + i] = v >> (8 * i);
+    };
+    bmp[0] = 'B', bmp[1] = 'M';
+    le(2, total, 4);
+    le(10, header, 4);
+    le(14, 40, 4);
+    le(18, pw, 4);
+    le(22, ph, 4);   // positief: onderste rij eerst
+    le(26, 1, 2);
+    le(28, 4, 2);    // 4 bit per pixel, palet van 16
+    le(34, rowBytes * ph, 4);
+    le(46, 16, 4);
+    for (int i = 0; i < PALETTE_N; i++) {   // index in de BMP = paneelcode
+      uint8_t *e = bmp + 54 + 4 * PALETTE[i].code;
+      e[0] = PALETTE[i].b, e[1] = PALETTE[i].g, e[2] = PALETTE[i].r;
+    }
+    for (int y = 0; y < ph; y++) memcpy(bmp + header + (size_t)(ph - 1 - y) * rowBytes, pf + (size_t)y * stride, stride);
+    free(pf);
+    logf("voorbeeld %dx%d klaar\n", pw, ph);
+    webui::publishPreview(bmp, total, "");
+    return;
+  }
+  free(pf);
+  free(bmp);
+  webui::publishPreview(nullptr, 0, err);
+}
+
 // ------------------------------------------------------------ setup/loop
 
 void setup() {
@@ -259,7 +448,7 @@ void setup() {
   logBegin();
   Serial.setTimeout(500);
   delay(300);
-  logf("\nfotolijst: %s, PSRAM %lu KB vrij\n", BOARD_NAME, (unsigned long)(ESP.getFreePsram() >> 10));
+  logf("\nfotolijst %s (%s): %s, PSRAM %lu KB vrij\n", FW_VERSION, FW_ENV, BOARD_NAME,(unsigned long)(ESP.getFreePsram() >> 10));
 
   for (int pin : BUTTON_PINS)
     if (pin >= 0) pinMode(pin, INPUT);
@@ -320,9 +509,9 @@ void loop() {
     settings = loadSettings();
     webui::unlock();
     target.rotation = settings.rotation;
+    if (WiFi.status() == WL_CONNECTED) schedule::begin(settings);   // tijdzone kan veranderd zijn
     logf("instellingen opnieuw ingelezen\n");
-    const uint32_t soonest = millis() + settings.refreshSeconds * 1000UL;
-    if ((int32_t)(nextFetch - soonest) > 0) nextFetch = soonest;   // korter interval: meteen gelden
+    planNext(schedule::secondsUntilNext(settings));   // rooster of vasthouden kan veranderd zijn
     if (rerender && photoShown) {
       rerenderPending = true;
       if (lastRefresh && millis() - lastRefresh < MIN_REFRESH_MS) setActivity("wachten tot het scherm weer mag verversen");
@@ -334,13 +523,17 @@ void loop() {
     const uint8_t *jpeg = webui::photoData(len);
     String err;
     setActivity("foto opnieuw omzetten");
-    if (jpeg && photos::renderJpeg(settings, jpeg, len, frame, err)) {
+    if (jpeg && photos::renderJpeg(settings, jpeg, len, &currentMeta, frame, err)) {
+      decorate(settings, target, frame);
       showFrame();
     } else {
       setActivity("");
       fetchNow = true;   // geen foto meer in het geheugen: dan maar een nieuwe
     }
   }
+
+  handleActions();
+  if (Settings ps; webui::takePreviewRequest(ps)) makePreview(ps);
 
   if (setupMode) {
     if (setupUntil && (int32_t)(millis() - setupUntil) >= 0 && settings.complete()) leaveSetup();
@@ -358,14 +551,15 @@ void loop() {
     previousNow = pin == BUTTON_PREV;
   }
 
-  if (fetchNow || (int32_t)(millis() - nextFetch) >= 0) {
+  const bool due = !settings.hold && (int32_t)(millis() - nextFetch) >= 0;
+  if (fetchNow || due) {
     fetchNow = false;
     if (setupMode) leaveSetup();
     fetchNow = false;
     const bool previous = previousNow;
     previousNow = false;
-    uint32_t wait = update(previous);
-    nextFetch = millis() + wait * 1000UL;
+    planNext(update(previous));
+    checkUpdatesIfDue();
     // Zuinig: nog even wakker blijven zodat MQTT de status en foto kan versturen en
     // opdrachten kan ophalen die klaarlagen; daarna slapen tot de volgende foto.
     if (settings.lowPower && !setupMode) sleepAfter = millis() | 1;
@@ -375,7 +569,8 @@ void loop() {
     if ((ha::settled() && awake > 500) || awake > 20000) {
       sleepAfter = 0;
       const int32_t left = (int32_t)(nextFetch - millis());
-      sleepUntilNext(left > 1000 ? left / 1000 : 1);
+      // Vastgehouden: alleen de knoppen wekken nog (plus eens per dag, voor updates e.d.).
+      sleepUntilNext(settings.hold ? 86400 : left > 1000 ? left / 1000 : 1);
     }
   }
   delay(5);

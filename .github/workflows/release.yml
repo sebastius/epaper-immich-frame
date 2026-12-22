@@ -1,0 +1,72 @@
+# Bij een tag "v1.2.3": beide varianten bouwen, een release maken met de .bin-bestanden
+# (de lijst haalt daar zelf updates vandaan) en de webflasher op GitHub Pages bijwerken.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:   # handmatig: alleen bouwen en de webflasher bijwerken, geen release
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ hashFiles('firmware/platformio.ini') }}
+      - run: pip install platformio
+      - name: Versie controleren
+        run: |
+          VERSION=$(sed -n 's/#define FW_VERSION "\(.*\)"/\1/p' firmware/src/version.h)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "v$VERSION" ]; then
+            echo "tag ${GITHUB_REF_NAME} past niet bij version.h ($VERSION)"; exit 1
+          fi
+      - name: Bouwen
+        run: cd firmware && pio run -e ee02_13in3 -e s3_5in65
+      - name: Bestanden verzamelen
+        run: |
+          mkdir -p out site
+          BOOT_APP0=~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin
+          for ENV in ee02_13in3 s3_5in65; do
+            B=firmware/.pio/build/$ENV
+            cp $B/firmware.bin out/firmware-$ENV.bin
+            mkdir -p site/$ENV
+            cp $B/bootloader.bin $B/partitions.bin $B/firmware.bin site/$ENV/
+            cp $BOOT_APP0 site/$ENV/boot_app0.bin
+          done
+          python3 flasher/manifests.py "$VERSION" site
+          cp flasher/index.html site/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: out/
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/
+      - name: Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*.bin
+          generate_release_notes: true
+
+  pages:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

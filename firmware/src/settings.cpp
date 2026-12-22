@@ -32,6 +32,26 @@ Settings loadSettings() {
   s.mqttPort = p.getUShort("mqport", s.mqttPort);
   s.mqttUser = p.getString("mquser", "");
   s.mqttPass = p.getString("mqpass", "");
+  s.source = p.getUChar("source", s.source);
+  s.people = p.getString("people", "");
+  s.faces = p.getBool("faces", s.faces);
+  s.caption = p.getUChar("caption", s.caption);
+  s.timezone = p.getString("tz", s.timezone);
+  s.scheduleMode = p.getUChar("schedmode", s.scheduleMode);
+  s.fixedTimes = p.getString("times", s.fixedTimes);
+  s.quietOn = p.getBool("quiet", s.quietOn);
+  s.quietFrom = p.getUShort("quietfrom", s.quietFrom);
+  s.quietTo = p.getUShort("quietto", s.quietTo);
+  s.hold = p.getBool("hold", s.hold);
+  s.cleanDaily = p.getBool("clean", s.cleanDaily);
+  s.lowBatWarn = p.getBool("lowbat", s.lowBatWarn);
+  s.otaMode = p.getUChar("ota", s.otaMode);
+  if (s.source >= SOURCE_N) s.source = 0;
+  if (s.caption >= CAPTION_N) s.caption = 0;
+  if (s.otaMode >= OTA_N) s.otaMode = 1;
+  if (s.quietFrom >= 1440) s.quietFrom = 0;
+  if (s.quietTo >= 1440) s.quietTo = 0;
+  if (s.timezone.isEmpty()) s.timezone = Settings().timezone;
   if (!validHostname(s.hostname)) s.hostname = "fotolijst";
   s.apPassword = p.getString("appass", "");
   if (s.apPassword.length() < 8) {
@@ -70,6 +90,20 @@ void saveSettings(const Settings &s) {
   p.putUShort("mqport", s.mqttPort);
   p.putString("mquser", s.mqttUser);
   p.putString("mqpass", s.mqttPass);
+  p.putUChar("source", s.source);
+  p.putString("people", s.people);
+  p.putBool("faces", s.faces);
+  p.putUChar("caption", s.caption);
+  p.putString("tz", s.timezone);
+  p.putUChar("schedmode", s.scheduleMode);
+  p.putString("times", s.fixedTimes);
+  p.putBool("quiet", s.quietOn);
+  p.putUShort("quietfrom", s.quietFrom);
+  p.putUShort("quietto", s.quietTo);
+  p.putBool("hold", s.hold);
+  p.putBool("clean", s.cleanDaily);
+  p.putBool("lowbat", s.lowBatWarn);
+  p.putUChar("ota", s.otaMode);
   p.end();
 }
 
@@ -87,6 +121,10 @@ bool validHostname(const String &h) {
     if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
   return true;
 }
+
+const char *const SOURCE_LABELS[SOURCE_N] = {"album(s)", "favorieten", "personen", "op deze dag"};
+const char *const CAPTION_LABELS[CAPTION_N] = {"geen", "datum", "datum en plaats"};
+const char *const OTA_LABELS[OTA_N] = {"niet zoeken", "melden", "zelf installeren"};
 
 const uint32_t REFRESH_OPTIONS[REFRESH_N] = {600, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400};
 const char *const REFRESH_LABELS[REFRESH_N] = {"elke 10 minuten", "elk half uur", "elk uur", "elke 3 uur",

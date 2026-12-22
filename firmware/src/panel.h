@@ -11,4 +11,7 @@ void begin();
 // eerst) en zet het paneel daarna in diepe slaap. false bij een BUSY-timeout.
 bool show(const uint8_t *frame);
 
+// Maakt het hele scherm wit (een volledige verversing), tegen spookbeelden.
+bool clear();
+
 }  // namespace panel

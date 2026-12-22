@@ -20,4 +20,7 @@ void drawSetup(const img::Target &t, uint8_t *frame, const SetupInfo &info);
 void drawMessage(const img::Target &t, uint8_t *frame, const String &title, const String &text,
                  const String &lanUrl);
 
+// Over een foto heen: links onder een onderschrift, rechts onder een accumelding (elk mag leeg).
+void drawOverlay(const img::Target &t, uint8_t *frame, const String &caption, const String &warning);
+
 }  // namespace screen

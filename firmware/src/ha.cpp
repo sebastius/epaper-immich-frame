@@ -8,6 +8,8 @@
 
 #include "board.h"
 #include "log.h"
+#include "schedule.h"
+#include "version.h"
 
 namespace ha {
 
@@ -27,6 +29,7 @@ static int lastError = 0;
 
 static constexpr uint32_t RETRY_MS = 30000;
 static constexpr const char *FIT_OPTIONS[] = {"bijsnijden", "hele foto"};
+static constexpr const char *SCHED_OPTIONS[] = {"na een vaste tijd", "op vaste tijden"};
 
 // ------------------------------------------------------------------ versturen
 
@@ -83,7 +86,7 @@ static void publishDiscovery() {
   dev["name"] = "Fotolijst";
   dev["mf"] = "epaper-immich-frame";
   dev["mdl"] = BOARD_NAME;
-  dev["sw"] = __DATE__;
+  dev["sw"] = FW_VERSION;
   dev["cu"] = "http://" + WiFi.localIP().toString() + "/";
   d["o"]["name"] = "epaper-immich-frame";
   d["o"]["url"] = "https://github.com/sebastius/epaper-immich-frame";
@@ -130,13 +133,33 @@ static void publishDiscovery() {
 
   button("new", "Nieuwe foto", "mdi:image-refresh");
   button("prev", "Vorige foto", "mdi:image-move");
+  button("never", "Nooit meer tonen", "mdi:image-remove");
+  {
+    JsonObject o = comp("update", "update", "Firmware");
+    o["stat_t"] = state;
+    o["val_tpl"] = "{{ value_json.fw | tojson }}";
+    o["cmd_t"] = base + "/cmd/update";
+    o["pl_inst"] = "install";
+    o["ent_cat"] = "diagnostic";
+    o["dev_cla"] = "firmware";
+    o = comp("check", "button", "Updates zoeken");
+    o["cmd_t"] = base + "/cmd/check";
+    o["ent_cat"] = "diagnostic";
+    o["ret"] = true;
+  }
   sensor("photo", "Foto", "mdi:image");
   sensor("result", "Laatste resultaat", "mdi:information-outline");
   sensor("activity", "Bezig met", "mdi:progress-clock");
+  sensor("next", "Volgende foto", "mdi:clock-outline");
   if (HAS_BATTERY) {
-    JsonObject o = sensor("battery", "Accu", nullptr);
+    JsonObject o = sensor("battery", "Accuspanning", nullptr);
     o["dev_cla"] = "voltage";
     o["unit_of_meas"] = "V";
+    o["stat_cla"] = "measurement";
+    o["ent_cat"] = "diagnostic";
+    o = sensor("batpct", "Accu", nullptr);
+    o["dev_cla"] = "battery";
+    o["unit_of_meas"] = "%";
     o["stat_cla"] = "measurement";
   }
   {
@@ -164,6 +187,24 @@ static void publishDiscovery() {
     o = setting("refresh", "select", "Nieuwe foto");
     for (int i = 0; i < REFRESH_N; i++) o["options"].add(REFRESH_LABELS[i]);
     o = setting("match", "switch", "Liefst dezelfde stand");
+    o = setting("source", "select", "Foto's uit");
+    for (int i = 0; i < SOURCE_N; i++) o["options"].add(SOURCE_LABELS[i]);
+    o = setting("caption", "select", "Onderschrift");
+    for (int i = 0; i < CAPTION_N; i++) o["options"].add(CAPTION_LABELS[i]);
+    o = setting("ota", "select", "Updates");
+    for (int i = 0; i < OTA_N; i++) o["options"].add(OTA_LABELS[i]);
+    o = setting("sched", "select", "Rooster");
+    for (const char *m : SCHED_OPTIONS) o["options"].add(m);
+    setting("faces", "switch", "Gezichten in beeld");
+    setting("quiet", "switch", "Rusttijd");
+    setting("clean", "switch", "Dagelijks wit verversen");
+    if (HAS_BATTERY) setting("lowbat", "switch", "Accumelding op het scherm");
+    o = setting("hold", "switch", "Foto vasthouden");
+    o.remove("ent_cat");   // geen instelling maar bediening
+    o["ic"] = "mdi:pin";
+    static const char *const texts[][2] = {{"times", "Vaste tijden"}, {"quietfrom", "Rusttijd van"},
+                                           {"quietto", "Rusttijd tot"}, {"album", "Album(s)"}, {"people", "Personen"}};
+    for (auto &t : texts) setting(t[0], "text", t[1])["max"] = 255;
   }
 
   String out;
@@ -191,6 +232,32 @@ static String stateJson() {
   d["fit"] = FIT_OPTIONS[cfg->contain ? 1 : 0];
   d["refresh"] = refreshLabel(cfg->refreshSeconds);
   d["match"] = cfg->onlyMatching ? "ON" : "OFF";
+  d["source"] = SOURCE_LABELS[cfg->source];
+  d["caption"] = CAPTION_LABELS[cfg->caption];
+  d["ota"] = OTA_LABELS[cfg->otaMode];
+  d["sched"] = SCHED_OPTIONS[cfg->scheduleMode ? 1 : 0];
+  auto onOff = [](bool b) { return b ? "ON" : "OFF"; };
+  d["faces"] = onOff(cfg->faces);
+  d["quiet"] = onOff(cfg->quietOn);
+  d["clean"] = onOff(cfg->cleanDaily);
+  d["lowbat"] = onOff(cfg->lowBatWarn);
+  d["hold"] = onOff(cfg->hold);
+  d["times"] = cfg->fixedTimes;
+  d["quietfrom"] = schedule::minutesText(cfg->quietFrom);
+  d["quietto"] = schedule::minutesText(cfg->quietTo);
+  d["album"] = cfg->immichAlbum;
+  d["people"] = cfg->people;
+  d["next"] = status->held ? String("vastgehouden") : status->nextAt ? schedule::timeText(status->nextAt) : String("onbekend");
+  if (HAS_BATTERY && status->batteryPercent >= 0) d["batpct"] = status->batteryPercent;
+  JsonObject fw = d["fw"].to<JsonObject>();
+  fw["installed_version"] = FW_VERSION;
+  fw["latest_version"] = status->updateLatest.length() ? status->updateLatest : String(FW_VERSION);
+  fw["title"] = "epaper-immich-frame";
+  if (status->updatePage.length()) fw["release_url"] = status->updatePage;
+  if (status->updateState.startsWith("installeren: ")) {
+    fw["in_progress"] = true;
+    fw["update_percentage"] = status->updateState.substring(13).toInt();
+  }
   String out;
   serializeJson(d, out);
   return out;
@@ -211,6 +278,9 @@ static void onMessage(char *topicC, uint8_t *payload, unsigned int len) {
     logf("MQTT: opdracht %s\n", what.c_str());
     if (what == "new") webui::requestFetch(false);
     else if (what == "prev") webui::requestFetch(true);
+    else if (what == "never") webui::requestAction(webui::NEVER_SHOW);
+    else if (what == "check") webui::requestAction(webui::OTA_CHECK);
+    else if (what == "update" && value == "install") webui::requestAction(webui::OTA_INSTALL);
     return;
   }
   if (!topic.startsWith(set)) return;
@@ -232,6 +302,32 @@ static void onMessage(char *topicC, uint8_t *payload, unsigned int len) {
     ok = false;
     for (int i = 0; i < REFRESH_N; i++)
       if (value == REFRESH_LABELS[i]) s.refreshSeconds = REFRESH_OPTIONS[i], ok = true;
+  } else if (key == "source" || key == "caption" || key == "ota" || key == "sched") {
+    const char *const *labels = key == "source" ? SOURCE_LABELS : key == "caption" ? CAPTION_LABELS
+                               : key == "ota"   ? OTA_LABELS    : SCHED_OPTIONS;
+    const int n = key == "source" ? SOURCE_N : key == "caption" ? CAPTION_N : key == "ota" ? OTA_N : 2;
+    ok = false;
+    for (int i = 0; i < n; i++) {
+      if (value != labels[i]) continue;
+      ok = true;
+      if (key == "source") s.source = i;
+      else if (key == "caption") s.caption = i;
+      else if (key == "ota") s.otaMode = i;
+      else s.scheduleMode = i;
+    }
+  } else if (key == "faces") s.faces = value == "ON";
+  else if (key == "quiet") s.quietOn = value == "ON";
+  else if (key == "clean") s.cleanDaily = value == "ON";
+  else if (key == "lowbat") s.lowBatWarn = value == "ON";
+  else if (key == "hold") s.hold = value == "ON";
+  else if (key == "album") s.immichAlbum = value, ok = value.length() > 0;
+  else if (key == "people") s.people = value;
+  else if (key == "times" || key == "quietfrom" || key == "quietto") {
+    int m[12], n = 0;
+    ok = schedule::parseTimes(value, m, key == "times" ? 12 : 1, n) && n > 0;
+    if (ok && key == "times") s.fixedTimes = value;
+    else if (ok && key == "quietfrom") s.quietFrom = m[0];
+    else if (ok) s.quietTo = m[0];
   } else {
     ok = false;
   }

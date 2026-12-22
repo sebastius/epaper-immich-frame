@@ -15,7 +15,26 @@ struct Status {
   String activity;          // waar de lijst nu mee bezig is ("" = niets)
   String photoId;           // Immich-id van de foto op het scherm ("" = geen foto)
   String photoName, photoDate;
+  time_t nextAt = 0;        // volgende automatische foto (0 = onbekend)
+  bool held = false;        // foto vastgehouden
+  int batteryPercent = -1;  // -1 = onbekend
+  String warning;           // gelukt, maar met een opmerking (bijv. ontbrekend API-recht)
+  // Updates
+  String updateLatest;      // nieuwste versie op GitHub ("" = nog niet gezocht)
+  String updatePage;        // webpagina van die release
+  String updateState;       // "geen update", "bezig: 40%", foutmelding, ...
+  bool updateAvailable = false;
 };
+
+// Opdrachten van de pagina of MQTT voor de hoofdtaak (bitmasker, zie takeActions).
+enum Action : uint8_t { NEVER_SHOW = 1, OTA_CHECK = 2, OTA_INSTALL = 4 };
+void requestAction(uint8_t a);
+uint8_t takeActions();
+
+// Voorbeeld van de beeldinstellingen: de pagina vraagt erom met andere waarden, de
+// hoofdtaak zet de huidige foto daarmee om en levert een BMP-bestand aan.
+bool takePreviewRequest(Settings &s);   // s: de instellingen om mee om te zetten
+void publishPreview(uint8_t *bmp, size_t len, const String &err);   // neemt het geheugen over
 
 // Routes registreren en de server starten in een eigen taak (eenmalig), zodat de pagina
 // ook reageert terwijl de lijst een foto ophaalt of het scherm ververst.

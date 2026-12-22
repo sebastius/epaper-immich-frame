@@ -14,6 +14,15 @@ static void fill(int y, uint8_t *row) { memcpy(row, cur + (size_t)y * (PANEL_W /
 
 void begin() { epd::begin(); }
 
+static void white(int, uint8_t *row) { memset(row, 0x11, PANEL_W / 2); }
+
+bool clear() {
+  if (!epd::init()) return false;
+  bool ok = epd::show(white);
+  epd::sleep();
+  return ok;
+}
+
 bool show(const uint8_t *frame) {
   if (!epd::init()) return false;
   cur = frame;

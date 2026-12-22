@@ -136,7 +136,8 @@ static bool init() {
   return true;
 }
 
-bool show(const uint8_t *frame) {
+// frame == nullptr: alles wit.
+static bool showFrame(const uint8_t *frame) {
   uint32_t t = millis();
   if (!init()) {
     digitalWrite(PIN_PANEL_PWR, LOW);
@@ -154,7 +155,10 @@ bool show(const uint8_t *frame) {
     digitalWrite(PIN_DC, LOW);
     SPI.transfer(0x10);
     digitalWrite(PIN_DC, HIGH);
-    for (int y = 0; y < PANEL_H; y++) SPI.writeBytes(frame + (size_t)y * rowBytes + chip * half, half);
+    static uint8_t white[PANEL_W / 4];
+    memset(white, 0x11, sizeof white);
+    for (int y = 0; y < PANEL_H; y++)
+      SPI.writeBytes(frame ? frame + (size_t)y * rowBytes + chip * half : white, half);
     deselect();
     SPI.endTransaction();
   }
@@ -177,6 +181,9 @@ bool show(const uint8_t *frame) {
   logf("paneel ververst in %lu s\n", (unsigned long)((millis() - t) / 1000));
   return ok;
 }
+
+bool show(const uint8_t *frame) { return showFrame(frame); }
+bool clear() { return showFrame(nullptr); }
 
 }  // namespace panel
 
