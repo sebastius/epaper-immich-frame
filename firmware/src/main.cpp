@@ -1,187 +1,277 @@
-// Fotolijst-firmware voor ESP32-S3 + Waveshare 5.65" 7-kleuren e-paper.
+// Fotolijst-firmware: foto's uit een Immich-album op een kleuren-e-paper.
 //
-// - Haalt periodiek een foto uit een Immich-album en zet die zelf om. Zie config.txt.
-// - De native USB-poort biedt een schijfje met config.txt aan; wijzigingen worden na een
-//   paar seconden overgenomen.
-// - Seriële commando's (COM-poort of native USB, 115200 baud):
-//     NOW                      meteen een nieuwe foto ophalen
-//     IMG0 + 134400 bytes      ruw frame tonen (tools/convert.py, tools/calibrate.py)
-//     IMG1/IMG2 + opties + frame   idem met paneelopties (TSE, PLL, rondes[, CDI])
-//   Na een frame via serieel wordt het automatisch ophalen 10 minuten uitgesteld.
+// - Nog niet ingesteld, wifi onbereikbaar of een knop ingedrukt: de lijst opent een eigen
+//   wifipunt en toont op het scherm hoe je verbinding maakt met de instellingenpagina.
+// - Ingesteld: haalt periodiek een foto op en zet die zelf om voor het paneel.
+// - "Altijd aan": blijft wakker; de webinterface is bereikbaar op het thuisnetwerk
+//   (http://fotolijst.local of het IP-adres). "Zuinig": diepe slaap tussen foto's; een knop
+//   wekt de lijst en opent de instellingen.
+// - Serieel (USB, 115200 baud): "NOW" haalt meteen een foto op; "IMG0" + frame toont een
+//   testbeeld (tools/convert.py, tools/calibrate.py).
 #include <Arduino.h>
-#include <USB.h>
+#include <ESPmDNS.h>
 #include <WiFi.h>
 #include <esp_heap_caps.h>
+#include <esp_sleep.h>
 
-#include "configdisk.h"
-#include "epd5in65f.h"
-#include "imaging.h"
+#include "board.h"
 #include "log.h"
+#include "panel.h"
 #include "photos.h"
+#include "screen.h"
 #include "settings.h"
+#include "webui.h"
 
-static uint8_t *frame = nullptr;
+static constexpr uint32_t SETUP_TIMEOUT_MS = 10 * 60 * 1000UL;   // wifipunt na een knop/fout
+static constexpr uint32_t RETRY_SECONDS = 300;                    // na een mislukte ophaalbeurt
+static constexpr uint32_t WIFI_TIMEOUT_MS = 30000;
+
 static Settings settings;
+static webui::Status status;
+static uint8_t *frame = nullptr;
+static img::Target target;
+
 static uint32_t nextFetch = 0;          // millis() van de volgende ophaalbeurt
-static bool fetchNow = true;
+static bool fetchNow = false;
+static bool setupMode = false;
+static uint32_t setupUntil = 0;         // 0 = blijft open tot de instellingen compleet zijn
+RTC_DATA_ATTR static bool photoShown = false;   // staat er een foto (en geen tekstscherm)?
 
-// ------------------------------------------------------------ scherm
+// ------------------------------------------------------------ hulpjes
 
-static void fromFrame(int y, uint8_t *row) {
-  memcpy(row, frame + (size_t)y * (epd::WIDTH / 2), epd::WIDTH / 2);
+static String lanUrl() {
+  if (WiFi.status() != WL_CONNECTED) return "";
+  return "http://" + WiFi.localIP().toString();
 }
 
-static void showFrame(const epd::Options &opts = epd::Options(), uint8_t passes = 1) {
-  if (!epd::init(opts)) {
-    logf("ERR scherm init\n");
-    return;
-  }
-  uint32_t t = millis();
-  bool ok = epd::show(fromFrame);
-  for (uint8_t i = 1; ok && i < passes; i++) ok = epd::refreshAgain();
-  epd::sleep();
-  logf("%s %lu s\n", ok ? "DONE" : "ERR refresh", (unsigned long)((millis() - t) / 1000));
+static float batteryVolts() {
+  if (PIN_BAT_ADC < 0) return 0;
+  digitalWrite(PIN_BAT_ADC_EN, HIGH);
+  delay(5);
+  uint32_t mv = 0;
+  for (int i = 0; i < 8; i++) mv += analogReadMilliVolts(PIN_BAT_ADC);
+  digitalWrite(PIN_BAT_ADC_EN, LOW);
+  return mv / 8 * 2 / 1000.0f;   // deler 1:2 (schatting)
 }
 
-// ------------------------------------------------------------ WiFi
+static bool buttonPressed() {
+  for (int pin : BUTTON_PINS)
+    if (pin >= 0 && digitalRead(pin) == LOW) return true;
+  return false;
+}
 
 static bool connectWifi() {
   if (WiFi.status() == WL_CONNECTED) return true;
-  if (settings.wifiSsid.isEmpty()) {
-    logf("ERR geen WIFI_SSID in config.txt\n");
-    return false;
-  }
+  if (settings.wifiSsid.isEmpty()) return false;
   logf("WiFi verbinden met '%s'...\n", settings.wifiSsid.c_str());
-  WiFi.mode(WIFI_STA);
+  WiFi.mode(webui::accessPointActive() ? WIFI_AP_STA : WIFI_STA);
+  WiFi.setHostname("fotolijst");
   WiFi.begin(settings.wifiSsid.c_str(), settings.wifiPass.c_str());
   uint32_t t = millis();
   while (WiFi.status() != WL_CONNECTED) {
-    if (millis() - t > 30000) {
+    if (millis() - t > WIFI_TIMEOUT_MS) {
       logf("ERR WiFi: geen verbinding (status %d)\n", WiFi.status());
-      WiFi.disconnect();
       return false;
     }
-    delay(250);
+    delay(100);
   }
   logf("WiFi ok, ip %s\n", WiFi.localIP().toString().c_str());
+  if (!settings.lowPower) MDNS.begin("fotolijst");
   return true;
 }
 
+static void setActivity(const char *what) {
+  webui::lock();
+  status.activity = what;
+  webui::unlock();
+}
+
+// Scherm verversen en de pagina laten weten wat er nu op staat.
+static bool showFrame() {
+  setActivity("scherm verversen");
+  bool ok = panel::show(frame);
+  setActivity("");
+  return ok;
+}
+
+// ------------------------------------------------------------ toestanden
+
+static void enterSetup(const String &reason, uint32_t timeoutMs) {
+  logf("instellen: %s\n", reason.c_str());
+  webui::startAccessPoint();
+  setupMode = true;
+  setupUntil = timeoutMs ? millis() + timeoutMs : 0;
+  screen::SetupInfo info{reason, apName(), settings.apPassword, lanUrl()};
+  screen::drawSetup(target, frame, info);
+  webui::dropPhoto();
+  webui::lock();
+  status.photoId = "";
+  webui::unlock();
+  showFrame();
+  photoShown = false;
+}
+
+static void leaveSetup() {
+  setupMode = false;
+  webui::stopAccessPoint();
+  fetchNow = true;
+}
+
+static void sleepUntilNext(uint32_t seconds) {
+  logf("slapen voor %lu s\n", (unsigned long)seconds);
+  Serial.flush();
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  esp_sleep_enable_timer_wakeup((uint64_t)seconds * 1000000ULL);
+  uint64_t mask = 0;
+  for (int pin : BUTTON_PINS)
+    if (pin >= 0) mask |= 1ULL << pin;
+  if (mask) esp_sleep_enable_ext1_wakeup_io(mask, ESP_EXT1_WAKEUP_ANY_LOW);
+  esp_deep_sleep_start();
+}
+
+// Eén ophaalbeurt; geeft het aantal seconden tot de volgende terug.
 static uint32_t update() {
-  if (!connectWifi()) return 300;
-  uint32_t t = millis();
-  photos::Result r = photos::fetchFrame(settings, frame);
-  logf("%s: %s (%lu ms)\n", r.ok ? "opgehaald" : "ERR", r.message.c_str(),
-       (unsigned long)(millis() - t));
-  if (r.ok) showFrame();
-  logf("volgende foto over %lu s\n", (unsigned long)r.sleepSeconds);
-  return r.sleepSeconds;
-}
-
-static void applySettings(const String &text) {
-  settings = parseSettings(text);
-  logf("instellingen: WiFi '%s', album '%s'%s, elke %lu s, stand %s/%d\n",
-       settings.wifiSsid.c_str(), settings.immichAlbum.c_str(),
-       settings.immichUrl.isEmpty() ? " (geen IMMICH_URL)" : "",
-       (unsigned long)settings.refreshSeconds, settings.orientation.c_str(), settings.rotation);
-}
-
-// ------------------------------------------------------------ serieel
-
-static Stream *cmdPort = nullptr;   // poort waarop het huidige commando binnenkomt
-
-static int readByte(uint32_t timeoutMs) {
-  uint32_t t = millis();
-  while (!cmdPort->available()) {
-    if (millis() - t > timeoutMs) return -1;
-    delay(1);
+  const float volts = batteryVolts();
+  webui::lock();
+  status.batteryVolts = volts;
+  webui::unlock();
+  setActivity("verbinden met wifi");
+  if (!connectWifi()) {
+    setActivity("");
+    enterSetup("Kan geen verbinding maken met wifi-netwerk '" + settings.wifiSsid + "'.",
+               SETUP_TIMEOUT_MS);
+    return RETRY_SECONDS;
   }
-  return cmdPort->read();
+  uint32_t t = millis();
+  webui::dropPhoto();   // geheugen vrijmaken voor de nieuwe download
+  photos::Result r = photos::fetchFrame(settings, frame, setActivity);
+  webui::publishPhoto(r.jpeg, r.jpegLen);
+  logf("%s: %s (%lu ms)\n", r.ok ? "opgehaald" : "ERR", r.message.c_str(), (unsigned long)(millis() - t));
+  webui::lock();
+  status.lastResult = r.message;
+  status.lastOk = r.ok;
+  status.lastMillis = millis();
+  status.activity = "";
+  if (r.ok) {
+    status.photoId = r.id;
+    status.photoName = r.name;
+    status.photoDate = r.date;
+  }
+  webui::unlock();
+  if (r.ok) {
+    photoShown = showFrame();
+  } else if (!photoShown) {
+    // Er staat nog geen foto: laat zien wat er mis is en waar je het oplost.
+    screen::drawMessage(target, frame, "Geen foto opgehaald", r.message,
+                        settings.lowPower ? "" : lanUrl());
+    showFrame();
+  }
+  return r.ok ? r.sleepSeconds : RETRY_SECONDS;
 }
 
-static bool readFrame() {
+// ------------------------------------------------------------ serieel testbeeld
+
+static void handleSerial() {
+  if (!Serial.available()) return;
+  char head[5] = {0};
+  if (Serial.readBytes(head, 3) != 3) return;
+  if (!strncmp(head, "NOW", 3)) {
+    fetchNow = true;
+    return;
+  }
+  if (strncmp(head, "IMG", 3) || Serial.readBytes(head + 3, 1) != 1 || head[3] != '0') return;
   size_t got = 0;
   uint32_t last = millis();
-  while (got < img::FRAME_BYTES) {
-    int n = cmdPort->available();
+  while (got < FRAME_BYTES) {
+    int n = Serial.available();
     if (n > 0) {
-      got += cmdPort->readBytes(frame + got, min((size_t)n, img::FRAME_BYTES - got));
+      got += Serial.readBytes(frame + got, min((size_t)n, (size_t)(FRAME_BYTES - got)));
       last = millis();
     } else if (millis() - last > 3000) {
       logf("ERR timeout na %u bytes\n", (unsigned)got);
-      return false;
-    }
-  }
-  logf("OK ontvangen\n");
-  return true;
-}
-
-static void handleCommand(Stream &port) {
-  cmdPort = &port;
-  String head;
-  for (int i = 0; i < 4; i++) {
-    int c = readByte(500);
-    if (c < 0) return;
-    head += (char)c;
-    if (i == 2 && head == "NOW") {
-      fetchNow = true;
       return;
     }
   }
-  if (!head.startsWith("IMG")) return;
-  epd::Options opts;
-  uint8_t passes = 1;
-  if (head[3] == '1' || head[3] == '2') {
-    int a = readByte(1000), b = readByte(1000), c = readByte(1000);
-    int d = head[3] == '2' ? readByte(1000) : opts.cdi;
-    if (a < 0 || b < 0 || c < 0 || d < 0) return;
-    opts.tse = a;
-    opts.pll = b;
-    passes = constrain(c, 1, 3);
-    opts.cdi = d;
-  } else if (head[3] != '0') {
-    return;
-  }
-  if (!readFrame()) return;
-  showFrame(opts, passes);
-  uint32_t pause = millis() + 600000UL;   // testbeeld 10 minuten laten staan
-  if ((int32_t)(pause - nextFetch) > 0) nextFetch = pause;
-  fetchNow = false;
+  logf("OK ontvangen\n");
+  webui::dropPhoto();
+  webui::lock();
+  status.photoId = "";
+  webui::unlock();
+  bool ok = showFrame();
+  logf("%s\n", ok ? "DONE" : "ERR refresh");
+  photoShown = ok;
+  nextFetch = millis() + 600000UL;   // testbeeld 10 minuten laten staan
 }
 
 // ------------------------------------------------------------ setup/loop
 
 void setup() {
   Serial.begin(115200);
-  Serial.setRxBufferSize(8192);
+  Serial.setTimeout(500);
   delay(300);
-  logf("\nfotolijst ESP32-S3, PSRAM %lu KB vrij\n", (unsigned long)(ESP.getFreePsram() >> 10));
+  logf("\nfotolijst: %s, PSRAM %lu KB vrij\n", BOARD_NAME, (unsigned long)(ESP.getFreePsram() >> 10));
 
-  frame = (uint8_t *)heap_caps_malloc(img::FRAME_BYTES, MALLOC_CAP_SPIRAM);
-  applySettings(configdisk::begin());
+  for (int pin : BUTTON_PINS)
+    if (pin >= 0) pinMode(pin, INPUT);
+  if (PIN_BAT_ADC_EN >= 0) pinMode(PIN_BAT_ADC_EN, OUTPUT);
 
-  USBSerial.begin();
-  configdisk::startUsb();
-  USB.productName("Fotolijst");
-  USB.begin();
+  settings = loadSettings();
+  target = {PANEL_W, PANEL_H, settings.rotation, PALETTE, PALETTE_N};
+  frame = (uint8_t *)heap_caps_malloc(FRAME_BYTES, MALLOC_CAP_SPIRAM);
+  if (!frame) {
+    logf("ERR geen geheugen voor het frame\n");
+    return;
+  }
+  panel::begin();
+  webui::begin(&settings, &status);
 
-  epd::begin();
+  const bool buttonWake = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1;
+  logf("instellingen: wifi '%s', album '%s', elke %lu s, stand %d, %s\n", settings.wifiSsid.c_str(),
+       settings.immichAlbum.c_str(), (unsigned long)settings.refreshSeconds, settings.rotation,
+       settings.lowPower ? "zuinig" : "altijd aan");
+
+  if (!settings.complete()) {
+    enterSetup("Nog niet ingesteld.", 0);
+  } else if (buttonWake) {
+    connectWifi();   // zodat ook het adres op het thuisnetwerk getoond kan worden
+    enterSetup("Instellingen geopend met de knop.", SETUP_TIMEOUT_MS);
+  } else {
+    fetchNow = true;
+  }
 }
 
 void loop() {
-  if (Serial.available()) handleCommand(Serial);
-  if (USBSerial.available()) handleCommand(USBSerial);
+  if (!frame) {
+    delay(1000);
+    return;
+  }
+  handleSerial();
 
-  String text;
-  if (configdisk::poll(text)) {
-    applySettings(text);
-    WiFi.disconnect();    // mogelijk andere WiFi-gegevens
-    fetchNow = true;
+  if (webui::takeRestartRequest()) {
+    delay(1500);   // antwoord nog laten versturen
+    ESP.restart();
+  }
+  if (webui::takeFetchRequest()) fetchNow = true;
+
+  if (setupMode) {
+    if (setupUntil && (int32_t)(millis() - setupUntil) >= 0 && settings.complete()) leaveSetup();
+    if (!fetchNow) {
+      delay(5);
+      return;
+    }
+  } else if (buttonPressed()) {
+    enterSetup("Instellingen geopend met de knop.", SETUP_TIMEOUT_MS);
+    return;
   }
 
   if (fetchNow || (int32_t)(millis() - nextFetch) >= 0) {
     fetchNow = false;
-    nextFetch = millis() + update() * 1000UL;
+    if (setupMode) leaveSetup();
+    fetchNow = false;
+    uint32_t wait = update();
+    if (settings.lowPower && !setupMode) sleepUntilNext(wait);
+    nextFetch = millis() + wait * 1000UL;
   }
-  delay(10);
+  delay(5);
 }

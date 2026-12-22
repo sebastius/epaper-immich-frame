@@ -1,40 +1,41 @@
 # Firmware
 
-ESP32-S3 firmware for the e-paper photo frame (PlatformIO, Arduino-ESP32 3.x).
-Build and flash instructions are in the [main README](../README.md).
+ESP32-S3 firmware for the e-paper photo frame (PlatformIO, Arduino-ESP32 3.x). One code
+base, two builds: `ee02_13in3` (Seeed XIAO EE02 + 13.3" Spectra 6) and `s3_5in65`
+(ESP32-S3 N16R8 + Waveshare 5.65" ACeP). Build and setup instructions are in the
+[main README](../README.md).
 
 ## How the pieces fit together
 
 ```mermaid
 flowchart LR
-    usb[["USB drive<br/>FOTOLIJST"]] --> configdisk
-    main[main.cpp] --> configdisk --> settings
+    phone([Phone / browser]) -- HTTP --> webui
+    main[main.cpp] --> webui --> settings[(settings<br/>NVS)]
     main --> photos -- HTTPS --> immich[(Immich)]
     photos --> imaging
-    main --> epd[epd5in65f] -- SPI --> panel[[e-paper panel]]
-    log[log] -.- main
+    main --> screen --> imaging
+    main --> panel -- SPI --> epaper[[e-paper panel]]
+    board[board.h<br/>pins, panel, palette] -.- main
 ```
 
-`log` is used by all modules.
-
-Every `REFRESH_SECONDS` (or right after `config.txt` changes, or on the `NOW` command)
-`main.cpp` connects to WiFi, asks `photos` for a new 134,400-byte frame and hands it to
-`epd5in65f`. If something fails, the current photo stays up and it retries in 5 minutes.
+`board.h` picks the pins, panel size and palette for the build; `log` is used by all
+modules. The web page runs in its own FreeRTOS task, so it keeps answering while the
+main loop downloads, converts or refreshes. The two share the status (and the JPEG shown
+on the page) under a mutex.
 
 ## Main loop
 
 ```mermaid
 flowchart TD
-    A([Power on]) --> B["Load config.txt from flash<br/>(create a default one on first boot)"]
-    B --> C[Start USB drive and serial ports]
-    C --> L{Serial command?}
-    L -- "IMG test image" --> T[Show test image] --> P[Pause automatic updates for 10 min] --> W
-    L -- NOW --> F
-    L -- no --> M{config.txt changed?}
-    M -- yes --> R[Apply settings, reconnect WiFi] --> F
-    M -- no --> Q{Time for a new photo?}
-    Q -- no --> W[Wait 10 ms] --> L
-    Q -- yes --> F
+    A([Power on / wake]) --> B[Load settings from NVS]
+    B --> C{Complete?}
+    C -- no --> S1
+    C -- "yes, woken by a button" --> S1
+    C -- yes --> F
+
+    S1["Setup mode: own WiFi network Fotolijst-XXXX,<br/>instructions + QR codes on the screen"] --> S2{Saved on the web page?}
+    S2 -- yes --> R[Restart with the new settings] --> A
+    S2 -- "no, 10 min passed<br/>(only if already set up)" --> F
 
     F[Connect to WiFi] --> G[Find album by name]
     G --> H["Get 40 random candidates<br/>(/api/search/random)"]
@@ -42,20 +43,21 @@ flowchart TD
     I --> J[Download preview JPEG]
     J --> K{Usable?}
     K -- "wrong orientation<br/>(max. 6 downloads)" --> J
-    K -- yes --> D["Decode at 1/2 or 1/4 scale,<br/>rotate if needed"]
-    D --> E[Crop, resize, colour, dither]
-    E --> S["Refresh panel (~12 s)"]
-    S --> N[Next photo after REFRESH_SECONDS] --> W
+    K -- yes --> D[Decode, crop or fit, colour, dither]
+    D --> P[Refresh panel]
+    P --> Q{Power mode}
+    Q -- always on --> W["Wait for the next photo;<br/>web page on the home network,<br/>button opens setup"] --> F
+    Q -- low power --> Z[Deep sleep until the next photo or a button] --> A
 
-    F -- no WiFi --> X
+    F -- no WiFi --> S1
     G -- not found --> X
     K -- "WebP or broken" --> X
-    X[Keep current photo, retry in 5 min] --> W
+    X["Keep the current photo<br/>(or show the error), retry in 5 min"] --> Q
 
     classDef err fill:#fde2e1,stroke:#c0392b,color:#000
     classDef ok fill:#e3f1e6,stroke:#2e7d32,color:#000
     class X err
-    class S ok
+    class P ok
 ```
 
 ## Files
@@ -64,30 +66,36 @@ flowchart TD
 
 | File | What it does |
 |---|---|
-| `main.cpp` | Entry point. `setup()` loads the settings, starts the USB drive and the panel; `loop()` handles serial commands (`NOW`, `IMG0/1/2` test images), watches `config.txt` for changes, and runs the fetch → show cycle on the refresh interval. Also owns the WiFi connection. |
-| `settings.h/.cpp` | The `Settings` struct (WiFi, Immich, interval, orientation, image tuning), the `KEY=value` parser for `config.txt` (handles comments, quotes, BOM, Windows line endings) and the template for a fresh `config.txt`. |
-| `configdisk.h/.cpp` | The **FOTOLIJST** USB drive. A 512 KB FAT image lives in PSRAM and is exposed over the native USB port (TinyUSB mass storage). Two seconds after the computer stops writing, the image is saved to LittleFS and `config.txt` is re-read through FatFs from a snapshot copy, so the host and the firmware never use the same buffer at once. Formats a new drive with a default `config.txt` on first boot. |
-| `photos.h/.cpp` | Talks to Immich: finds the album by name (own and shared albums), gets candidates from `/api/search/random` (falls back to the album's asset list on older Immich versions), prefers photos it hasn't shown recently and that match `ORIENTATION`, downloads `/api/assets/{id}/thumbnail?size=preview`, and runs it through `imaging`. HTTPS uses the built-in CA bundle. Rejects WebP previews with a clear message. |
-| `imaging.h/.cpp` | The image pipeline, platform-independent so it also builds on a PC. Decodes the JPEG with JPEGDEC at ½, ¼ or ⅛ scale (as small as possible while still covering 600×448), rotates while decoding, crops like Pillow's `ImageOps.fit`, downsizes by area averaging, applies saturation/contrast/brightness/warmth with Pillow's formulas, and Floyd–Steinberg-dithers row by row against the **measured** panel palette. Output is the packed 4-bit frame. |
-| `red_jpeg.h` | A tiny solid-red JPEG. `imaging` decodes it once per scale to find out whether JPEGDEC delivers R,G,B or B,G,R on that code path. |
-| `epd5in65f.h/.cpp` | Driver for the Waveshare 5.65" 7-colour panel: pin definitions, reset, the init sequence from Waveshare's reference driver, streaming a frame row by row, refresh with BUSY timeouts, and deep sleep. `Options` exposes the temperature/PLL/border registers used for the experiments in the main README. |
-| `log.h/.cpp` | `logf()`: printf-style logging to the COM port and, when a terminal is open on it, the native USB serial port. Defines the `USBSerial` object. |
+| `main.cpp` | Entry point and state machine: setup mode (own WiFi network + instructions on the screen), the fetch → show cycle, always-on vs. low-power (deep sleep with timer and button wake-up), the WiFi connection, battery voltage, and serial commands (`NOW`, `IMG0` + raw frame). |
+| `board.h` | Per-build constants: pins, panel size, buttons, battery, palette, board name. Selected by `-DBOARD_XIAO_EE02` or `-DBOARD_S3_DEVKIT_5IN65` in `platformio.ini`. |
+| `palettes.h` | Panel colours as RGB plus the panel's colour code: the measured 7-colour ACeP palette and the (estimated) Spectra 6 palette. |
+| `settings.h/.cpp` | The `Settings` struct (WiFi, Immich, interval, rotation, fit, power mode, image tuning), stored in NVS. Also generates the setup network's password once and the network name `Fotolijst-XXXX` (from the MAC address). |
+| `webui.h/.cpp` | The web page (Dutch) in its own task: status with the current photo (the JPEG that was downloaded from Immich, kept in PSRAM), the settings form with show/hide buttons on secret fields, *new photo now*, and the setup network with a captive-portal DNS. |
+| `screen.h/.cpp` | Text screens drawn straight into the frame with Adafruit GFX fonts: the setup instructions with two QR codes (join the network, open the page) and error messages. |
+| `photos.h/.cpp` | Talks to Immich: finds the album by name (own and shared albums), gets candidates from `/api/search/random` (falls back to the album's asset list on older Immich versions), prefers photos it hasn't shown recently (list kept in RTC memory across deep sleep) and that match the frame's orientation, downloads `/api/assets/{id}/thumbnail?size=preview`, and runs it through `imaging`. HTTPS uses the built-in CA bundle. Rejects WebP previews with a clear message. |
+| `imaging.h/.cpp` | The image pipeline, platform-independent so it also builds on a PC. Decodes the JPEG with JPEGDEC (scaled down while decoding when possible), then in one streaming pass per row: crops (fill) or letterboxes in white (contain), resizes by area averaging, applies saturation/contrast/brightness/warmth with Pillow's formulas, and Floyd–Steinberg-dithers against the panel palette. Writes into the packed 4-bit frame in any of four rotations. |
+| `red_jpeg.h` | A tiny solid-red JPEG. `imaging` decodes it once per scale to find out whether JPEGDEC swaps red and blue on that code path. |
+| `panel.h` | Common panel interface: `begin()` and `show(frame)` (refresh, then sleep). |
+| `panel_t133a01.cpp` | Driver for the 13.3" Spectra 6 (T133A01): panel power, reset, the init sequence from Seeed_GFX2 (MIT), and the two controllers (CS for the left 600 columns, CS2 for the right). |
+| `panel_5in65.cpp`, `epd5in65f.h/.cpp` | The 5.65" ACeP: `panel` wrapper and the driver (init sequence from Waveshare's reference driver, BUSY timeouts, deep sleep). `epd5in65f` keeps the `Options` used for the register experiments in the main README. |
+| `log.h/.cpp` | `logf()`: printf-style logging to the serial port. |
 
 ### Other
 
 | File | What it does |
 |---|---|
-| `platformio.ini` | Board config for the ESP32-S3 N16R8 (octal PSRAM, 16 MB flash, LittleFS), TinyUSB mode for the native port, and the flags that keep JPEGDEC on its plain C path (its S3 SIMD code needs esp-dsp headers that aren't on the include path). |
-| `test/host/imaging_test.cpp` | Runs `imaging` on a PC: decodes a JPEG, writes a preview (PPM) and the raw frame. Used to compare the firmware's output with `tools/epaper.py`. |
+| `platformio.ini` | The two builds. Both: octal PSRAM, 16 MB flash, and the flags that keep JPEGDEC on its plain C path (its S3 SIMD code needs esp-dsp headers that aren't on the include path). The EE02 uses the `XIAO_ESP32S3_Plus` variant and USB-CDC on boot. |
+| `test/host/imaging_test.cpp` | Runs `imaging` on a PC: decodes a JPEG, writes a preview (PPM) and the raw frame, for either palette, rotation and fit. |
 | `test/host/build.sh` | Builds that test with `g++` against the JPEGDEC sources PlatformIO downloaded (`pio pkg install` first). |
 
-## Memory use
+## Memory use (13.3")
 
 | What | Where | Size |
 |---|---|---|
-| Downloaded JPEG | PSRAM | ~0.2–0.5 MB |
-| Decoded photo (e.g. 960×720 RGB) | PSRAM | ~2 MB |
-| Resized photo before dithering | PSRAM | 0.8 MB |
-| Dithering error rows | internal RAM | 14 KB |
-| Frame for the panel | PSRAM | 131 KB |
-| Config drive + snapshot | PSRAM | 2 × 512 KB |
+| Downloaded JPEG (kept afterwards for the web page) | PSRAM | ~0.2–0.5 MB |
+| Decoded photo (1440×1920 RGB565) | PSRAM | 5.5 MB |
+| Dithering error rows, resize tables | internal RAM | ~45 KB |
+| Frame for the panel | PSRAM | 960 KB |
+
+The previous JPEG is freed before a new download, because the decoded photo, the new
+JPEG and the frame together nearly fill the 8 MB of PSRAM.

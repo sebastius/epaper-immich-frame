@@ -5,16 +5,17 @@
 #include <NetworkClientSecure.h>
 #include <esp_heap_caps.h>
 
-#include <deque>
-
+#include "board.h"
 #include "imaging.h"
 #include "log.h"
 
 namespace photos {
 
 static constexpr int MAX_DOWNLOADS = 6;      // per ophaalbeurt, om een passende stand te vinden
-static constexpr size_t RECENT = 30;        // zoveel recent getoonde foto's overslaan
-static std::deque<String> recent;
+static constexpr int RECENT = 30;           // zoveel recent getoonde foto's overslaan
+// In RTC-geheugen, zodat de lijst een diepe slaap overleeft.
+RTC_DATA_ATTR static char recent[RECENT][40];
+RTC_DATA_ATTR static int recentNext = 0;
 static String albumId, albumFor;            // gevonden album-id en voor welke naam/URL
 
 // ------------------------------------------------------------ HTTP
@@ -119,10 +120,22 @@ static bool resolveAlbum(const Settings &s, String &err) {
   return false;
 }
 
+static int portraitFromExif(JsonObject e);
+
 struct Candidate {
   String id;
   int portrait = -1;   // -1 = onbekend, 0 = liggend, 1 = staand
+  String name, date;
 };
+
+static Candidate candidate(JsonObject a) {
+  Candidate c{a["id"].as<String>(), portraitFromExif(a["exifInfo"]), a["originalFileName"] | "", ""};
+  const char *d = a["exifInfo"]["dateTimeOriginal"] | (a["fileCreatedAt"] | "");
+  if (strlen(d) >= 10) {   // "2023-08-12T..." -> "12-08-2023"
+    c.date = String(d + 8).substring(0, 2) + "-" + String(d + 5).substring(0, 2) + "-" + String(d).substring(0, 4);
+  }
+  return c;
+}
 
 // Uit exifInfo: staand of liggend (EXIF-oriëntatie 5..8 = gedraaid opgeslagen).
 static int portraitFromExif(JsonObject e) {
@@ -140,6 +153,9 @@ static bool candidates(const Settings &s, std::vector<Candidate> &out, String &e
   filter[0]["exifInfo"]["exifImageWidth"] = true;
   filter[0]["exifInfo"]["exifImageHeight"] = true;
   filter[0]["exifInfo"]["orientation"] = true;
+  filter[0]["exifInfo"]["dateTimeOriginal"] = true;
+  filter[0]["originalFileName"] = true;
+  filter[0]["fileCreatedAt"] = true;
 
   Response r;
   String body = "{\"albumIds\":[\"" + albumId + "\"],\"type\":\"IMAGE\",\"size\":40,\"withExif\":true}";
@@ -147,7 +163,7 @@ static bool candidates(const Settings &s, std::vector<Candidate> &out, String &e
   if (request(s.immichUrl + "/api/search/random", "POST", s.immichKey, body, r) &&
       !deserializeJson(doc, r.body.data, r.body.len, DeserializationOption::Filter(filter))) {
     for (JsonObject a : doc.as<JsonArray>())
-      out.push_back({a["id"].as<String>(), portraitFromExif(a["exifInfo"])});
+      out.push_back(candidate(a));
     return true;
   }
   // Oudere Immich-versies: alle foto's van het album ophalen.
@@ -156,6 +172,8 @@ static bool candidates(const Settings &s, std::vector<Candidate> &out, String &e
   f2["assets"][0]["id"] = true;
   f2["assets"][0]["type"] = true;
   f2["assets"][0]["exifInfo"] = filter[0]["exifInfo"];
+  f2["assets"][0]["originalFileName"] = true;
+  f2["assets"][0]["fileCreatedAt"] = true;
   Response r2;
   if (!request(s.immichUrl + "/api/albums/" + albumId, "GET", s.immichKey, "", r2)) {
     err = "album opvragen: " + httpError(r2);
@@ -167,19 +185,28 @@ static bool candidates(const Settings &s, std::vector<Candidate> &out, String &e
     return false;
   }
   for (JsonObject a : d2["assets"].as<JsonArray>())
-    if (a["type"] == "IMAGE") out.push_back({a["id"].as<String>(), portraitFromExif(a["exifInfo"])});
+    if (a["type"] == "IMAGE") out.push_back(candidate(a));
   // willekeurige volgorde
   for (size_t i = out.size(); i > 1; i--) std::swap(out[i - 1], out[esp_random() % i]);
   return true;
 }
 
 static bool isRecent(const String &id) {
-  for (auto &r : recent)
-    if (r == id) return true;
+  for (int i = 0; i < RECENT; i++)
+    if (id == recent[i]) return true;
   return false;
 }
 
-static Result fromImmich(const Settings &s, uint8_t *frame) {
+static void remember(const String &id) {
+  strlcpy(recent[recentNext], id.c_str(), sizeof recent[0]);
+  recentNext = (recentNext + 1) % RECENT;
+}
+
+static Result fromImmich(const Settings &s, uint8_t *frame, void (*progress)(const char *)) {
+  auto say = [&](const char *what) {
+    if (progress) progress(what);
+  };
+  say("album opzoeken");
   Result res;
   res.sleepSeconds = 300;
   String err;
@@ -197,13 +224,15 @@ static Result fromImmich(const Settings &s, uint8_t *frame) {
     return res;
   }
 
-  const bool wantAny = s.orientation == "auto";
-  const int want = s.orientation == "portrait";
+  img::Target t{PANEL_W, PANEL_H, s.rotation, PALETTE, PALETTE_N};
+  int vw, vh;
+  img::viewSize(t, vw, vh);
+  const int want = vh > vw;   // staand lijstje: liefst staande foto's
   // Volgorde: nieuw en passend, dan nieuw en onbekend, dan recent; niet-passende achteraan.
   auto rank = [&](const Candidate &c) {
     int r = isRecent(c.id) ? 2 : 0;
-    if (!wantAny && c.portrait >= 0 && c.portrait != want) r += 4;
-    else if (!wantAny && c.portrait < 0) r += 1;
+    if (s.onlyMatching && c.portrait >= 0 && c.portrait != want) r += 4;
+    else if (s.onlyMatching && c.portrait < 0) r += 1;
     return r;
   };
   std::stable_sort(list.begin(), list.end(),
@@ -214,6 +243,7 @@ static Result fromImmich(const Settings &s, uint8_t *frame) {
     if (downloads >= MAX_DOWNLOADS) break;
     Response r;
     downloads++;
+    say("foto downloaden");
     if (!request(s.immichUrl + "/api/assets/" + c.id + "/thumbnail?size=preview", "GET",
                  s.immichKey, "", r)) {
       res.message = "foto downloaden: " + httpError(r);
@@ -228,36 +258,40 @@ static Result fromImmich(const Settings &s, uint8_t *frame) {
       res.message = "foto " + c.id + " is geen bruikbare JPEG (" + r.contentType + ")";
       continue;
     }
-    bool portrait = h > w;
-    if (!wantAny && (int)portrait != want && downloads < MAX_DOWNLOADS) continue;
+    const bool portrait = h > w;
+    if (s.onlyMatching && (int)portrait != want && downloads < MAX_DOWNLOADS) continue;
 
-    bool rotate = s.orientation == "portrait" || (wantAny && portrait);
-    int rotation = rotate ? s.rotation : 0;
-    float cx = 0.5f, cy = 0.35f;   // bovenkant van de foto iets meer in beeld
-    if (rotation == 90) { cx = 0.35f; cy = 0.5f; }
-    else if (rotation == 270) { cx = 0.65f; cy = 0.5f; }
-
-    uint32_t t = millis();
+    const img::Fit fit = s.contain ? img::Fit::Contain : img::Fit::Fill;
+    int minW, minH;
+    img::neededSize(t, fit, w, h, minW, minH);
+    say("foto omzetten");
+    uint32_t t0 = millis();
     img::Image im;
-    if (!img::decodeJpeg(r.body.data, r.body.len, rotation, im)) {
-      res.message = "decoderen mislukt";
+    if (!img::decodeJpeg(r.body.data, r.body.len, minW, minH, im)) {
+      res.message = "decoderen mislukt (geheugen?)";
       continue;
     }
-    uint32_t td = millis();
+    uint32_t t1 = millis();
     img::Params p{s.saturation, s.contrast, s.brightness, s.warmth};
-    bool ok = img::render(im, cx, cy, p, frame);
+    // Bij bijsnijden de bovenkant van de foto iets meer in beeld houden (hoofden).
+    bool ok = img::render(im, t, fit, 0.5f, 0.35f, p, frame);
     logf("foto %dx%d -> %dx%d: decoderen %lu ms, omzetten %lu ms\n", w, h, im.w, im.h,
-         (unsigned long)(td - t), (unsigned long)(millis() - td));
+         (unsigned long)(t1 - t0), (unsigned long)(millis() - t1));
     img::freeImage(im);
     if (!ok) {
       res.message = "omzetten mislukt (geheugen?)";
       continue;
     }
-    recent.push_back(c.id);
-    if (recent.size() > RECENT) recent.pop_front();
+    remember(c.id);
     res.ok = true;
     res.sleepSeconds = s.refreshSeconds;
-    res.message = "foto " + c.id + (portrait ? " (staand" : " (liggend") + (rotate ? ", gedraaid)" : ")");
+    res.message = String(portrait ? "staande" : "liggende") + " foto " + c.id.substring(0, 8);
+    res.id = c.id;
+    res.jpeg = r.body.data;   // eigendom overnemen, zodat de webinterface hem kan tonen
+    res.jpegLen = r.body.len;
+    r.body.data = nullptr;
+    res.name = c.name;
+    res.date = c.date;
     return res;
   }
   if (res.message.isEmpty()) res.message = "geen geschikte foto gevonden";
@@ -266,10 +300,12 @@ static Result fromImmich(const Settings &s, uint8_t *frame) {
 
 // ------------------------------------------------------------ publiek
 
-Result fetchFrame(const Settings &s, uint8_t *frame) {
-  if (s.immichUrl.isEmpty()) return {false, 300, "geen IMMICH_URL in config.txt"};
-  if (s.immichKey.isEmpty()) return {false, 300, "geen IMMICH_API_KEY in config.txt"};
-  return fromImmich(s, frame);
+Result fetchFrame(const Settings &s, uint8_t *frame, void (*progress)(const char *)) {
+  Result r;
+  if (s.immichUrl.isEmpty()) r.message = "geen Immich-adres ingesteld";
+  else if (s.immichKey.isEmpty()) r.message = "geen API-sleutel ingesteld";
+  else r = fromImmich(s, frame, progress);
+  return r;
 }
 
 }  // namespace photos

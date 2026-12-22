@@ -1,3 +1,6 @@
+#include "board.h"
+#if defined(PANEL_5IN65F)
+
 #include "epd5in65f.h"
 
 #include "log.h"
@@ -113,3 +116,5 @@ void sleep() {
 }
 
 }  // namespace epd
+
+#endif  // PANEL_5IN65F

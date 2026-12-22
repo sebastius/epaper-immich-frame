@@ -1,9 +1,17 @@
 # epaper-immich-frame
 
-A self-updating photo frame: an **ESP32-S3** with a **Waveshare 5.65" 7-colour ACeP
-e-paper display** (600×448) shows a random photo from an album in your own
-[Immich](https://immich.app) server, every hour or once a day. No extra server needed:
-the ESP32 downloads, crops, colour-corrects and dithers the photo itself.
+A self-updating photo frame: an **ESP32-S3** and a colour e-paper panel show a random
+photo from an album in your own [Immich](https://immich.app) server. No extra server
+needed: the ESP32 downloads, crops, colour-corrects and dithers the photo itself. You
+set it up from your phone: the frame opens its own WiFi network and shows the
+instructions on its screen.
+
+One firmware supports two builds:
+
+| Build | Board | Panel |
+|---|---|---|
+| `ee02_13in3` (default) | Seeed [XIAO ePaper DIY Kit EE02](https://www.seeedstudio.com/XIAO-ePaper-DIY-Kit-EE02-for-13-3-Spectratm-6-E-Ink.html) (XIAO ESP32-S3 Plus) | [13.3" Spectra 6](https://www.seeedstudio.com/13-3inch-Six-Color-eInk-ePaper-Display-with-1200x1600-Pixels-p-6569.html), 1200×1600, 6 colours |
+| `s3_5in65` | ESP32-S3 dev board, N16R8 | Waveshare 5.65" ACeP (F), 600×448, 7 colours |
 
 > **Written by AI.** All code and this documentation were written by an
 > AI coding assistant, directed and tested on real hardware by a human. It works on the
@@ -16,32 +24,117 @@ flowchart LR
     immich[(Immich album)] -- "HTTPS + API key" --> esp
     subgraph esp [ESP32-S3]
         direction TB
-        d1[Download preview JPEG] --> d2[Decode and rotate] --> d3[Crop and resize] --> d4[Colour and dither to 7 colours]
+        d1[Download preview JPEG] --> d2[Decode] --> d3[Crop or fit, resize, rotate] --> d4[Colour and dither to the panel's colours]
     end
-    esp -- SPI --> panel[[e-paper 600x448]]
+    esp -- SPI --> panel[[e-paper panel]]
+    phone([Phone or laptop]) -- "web page: settings, current photo" --> esp
 ```
 
 1. The ESP32 picks a random photo from an Immich album (`/api/search/random`, skipping
-   the last 30 it showed) and downloads Immich's **preview** JPEG (1440 px by default).
-2. It decodes the JPEG at ½ or ¼ scale straight into PSRAM, rotates portrait photos a
-   quarter turn if you want, and crops to 600×448 (biased towards the top, so heads stay
-   in frame).
-3. It boosts saturation/contrast and dithers (Floyd–Steinberg) against the **measured**
-   colours of the panel. ACeP colours are much duller than pure RGB, and dithering
-   against the real ones gives noticeably more faithful results.
-4. It refreshes the panel (~12 s) and waits until the next photo.
+   the last 30 it showed, preferring photos in the frame's orientation) and downloads
+   Immich's **preview** JPEG (1440 px by default).
+2. It decodes the JPEG straight into PSRAM (at ½, ¼ or ⅛ scale when the photo is much
+   bigger than the panel), then crops it to fill the screen (biased towards the top, so
+   heads stay in frame) or fits it whole with white borders.
+3. In a single streaming pass it resizes, boosts saturation/contrast and dithers
+   (Floyd–Steinberg) against the **measured** colours of the panel. E-paper colours are
+   much duller than pure RGB, and dithering against the real ones gives noticeably more
+   faithful results.
+4. It refreshes the panel and waits until the next photo, or sleeps (battery mode).
 
-Decoding and converting take about 5–7 s on the ESP32-S3; a whole update including WiFi
-and HTTPS takes ~20 s. Certificates are verified with the built-in CA bundle.
+| | 13.3" (1200×1600) | 5.65" (600×448) |
+|---|---|---|
+| Decode + convert | ~27 s | ~5–7 s |
+| Whole update incl. WiFi and HTTPS | ~35 s + 30 s refresh | ~20 s |
+
+Certificates are verified with the built-in CA bundle.
+
+## Setting it up
+
+1. **Immich.** Create an album, e.g. **Fotolijst**, and add the photos you want on the
+   frame. Make an API key (*Account Settings → API Keys*) with only `album.read`,
+   `asset.read` and `asset.view`. Leave *Administration → Image Settings → Preview* on
+   **JPEG** (the default); WebP previews can't be decoded on the ESP32.
+2. **Flash** the firmware (see below) and power the frame.
+3. The screen shows the frame's own WiFi network **Fotolijst-XXXX**, its password, and two
+   QR codes. Join that network (scan the first QR code) and open **http://192.168.4.1**
+   (or scan the second one). Phones often open the page by themselves; if that small
+   window misbehaves, close it and use the normal browser.
+4. Fill in your WiFi network, the Immich address, API key and album, and press **Opslaan**
+   (save). The frame restarts, joins your WiFi and shows the first photo about a minute
+   later. If it can't connect, the instructions come back on the screen.
+
+The setup screen also appears when the frame can't reach your WiFi (for 10 minutes, then
+it retries) and when you press one of the EE02's buttons.
+
+### The web page
+
+| Section | Settings |
+|---|---|
+| Status | WiFi, last result, battery voltage, what the frame is busy with, the photo on the screen (name, date, link to Immich), **Nu een nieuwe foto** (new photo now) |
+| Wifi | network (with a list of networks it sees; 2.4 GHz only), password |
+| Immich | address, API key, album name or id (shared albums work too) |
+| Lijstje (frame) | orientation (portrait/landscape, both also 180° turned), crop or fit with white borders, prefer photos in the frame's orientation, how often a new photo (10 min to daily), power mode (EE02) |
+| Beeld (image) | saturation, contrast, brightness, warmth, and a button that fills in the defaults |
+
+The password and API key fields have an eye button to show what's stored. **There is no
+login on the page**: anyone on your network who opens it can read them. The page keeps
+working while the frame downloads or refreshes; it reloads itself until the frame is done.
+
+In "always on" mode the page stays reachable on your home network at the frame's IP
+address or **http://fotolijst.local**.
+
+### Power modes (EE02)
+
+| Mode | |
+|---|---|
+| **Always on** (USB power) | Stays awake between photos; the web page is always reachable. |
+| **Low power** (battery) | Deep sleep between photos. Press any of the three buttons to wake it and open the setup network for 10 minutes. |
+
+The frame can't tell a USB charger from a battery, so you pick the mode on the web page.
 
 ## Hardware
+
+### Seeed XIAO EE02 + 13.3" Spectra 6
+
+Plug the panel's flat cable into the EE02 and the board into USB-C. Nothing to wire.
+The firmware uses the pins from Seeed's Seeed_GFX2 library and the EE02 schematic:
+
+| Signal | GPIO |
+|---|---|
+| SCK / MOSI | 7 / 9 |
+| CS (left half) / CS2 (right half) | 44 / 41 |
+| DC / RST / BUSY | 10 / 38 / 4 |
+| Panel power enable | 43 |
+| Battery ADC / ADC enable | 1 / 6 |
+| Buttons | 2, 3, 5 |
+
+The panel (T133A01) is natively portrait and has two controllers, one per half (600
+columns each). A refresh takes about 30 s; don't refresh more often than every 3 minutes.
+
+### ESP32-S3 N16R8 + Waveshare 5.65"
 
 | Part | Notes |
 |---|---|
 | ESP32-S3 dev board, **N16R8** | 16 MB flash, 8 MB octal PSRAM; e.g. an ESP32-S3-DevKitC-1 clone with two USB-C ports |
 | Waveshare 5.65inch e-Paper Module (F) | 600×448, black/white/green/blue/red/yellow/orange |
 
-### Dimensions
+| Display | ESP32-S3 |
+|---|---|
+| VCC | **3V3** (not 5V: the module takes its logic level from VCC) |
+| GND | GND |
+| DIN | GPIO 11 |
+| CLK | GPIO 12 |
+| CS | GPIO 10 |
+| DC | GPIO 9 |
+| RST | GPIO 8 |
+| BUSY | GPIO 7 |
+
+DIN/CLK/CS are the S3's native FSPI pins. Avoid GPIO 26–32 (flash), 35–37 (octal
+PSRAM), 0/3/45/46 (strapping), 19/20 (USB) and 43/44 (UART). Flash and log through the
+**COM** (UART) port.
+
+#### Dimensions
 
 Official drawings from Waveshare:
 
@@ -74,113 +167,72 @@ PH2.0 connector at 6 mm behind the PCB. Treat these as keep-out volumes, not exa
 mounting holes, glass centred on the PCB.
 Generated by [`hardware/display_model.py`](hardware/display_model.py).
 
-### Wiring
 
-| Display | ESP32-S3 |
-|---|---|
-| VCC | **3V3** (not 5V: the module takes its logic level from VCC) |
-| GND | GND |
-| DIN | GPIO 11 |
-| CLK | GPIO 12 |
-| CS | GPIO 10 |
-| DC | GPIO 9 |
-| RST | GPIO 8 |
-| BUSY | GPIO 7 |
-
-DIN/CLK/CS are the S3's native FSPI pins. On a DevKitC-1 layout all of these sit next to
-each other on one header. Avoid GPIO 26–32 (flash), 35–37 (octal PSRAM), 0/3/45/46
-(strapping), 19/20 (USB) and 43/44 (UART).
-
-### The two USB ports
-
-| Port | Used for |
-|---|---|
-| **COM** / UART (USB-serial chip) | flashing and the serial log |
-| **USB** (native) | the `config.txt` drive, a second serial log, sending test images; also power |
-
-In normal use only the native **USB** port needs a cable.
-
-## 1. Immich
-
-1. Create an album, e.g. **Fotolijst**, and add the photos you want on the frame.
-2. *Account Settings → API Keys → New API Key* with only `album.read`, `asset.read` and
-   `asset.view`.
-3. Leave *Administration → Image Settings → Preview* on **JPEG** (the default). WebP
-   previews can't be decoded on the ESP32.
-
-## 2. Firmware
+## Firmware
 
 Built with [PlatformIO](https://platformio.org) on Arduino-ESP32 3.x. See
 [`firmware/README.md`](firmware/README.md) for what each source file does.
 
 ```sh
 cd firmware
-pio run -t upload --upload-port /dev/ttyACM0     # the COM port
+pio run -e ee02_13in3 -t upload     # XIAO EE02 + 13.3"
+pio run -e s3_5in65 -t upload       # ESP32-S3 + 5.65" (COM port)
 ```
 
-### Settings: `config.txt`
+Settings live in the ESP32's flash (NVS) and survive reflashing.
 
-Plug the native **USB** port into a computer: the frame shows up as a small drive
-**FOTOLIJST** with `config.txt`. Edit and save; after two seconds of quiet the frame
-stores the settings in flash, applies them and fetches a new photo. No need to eject.
+### Serial
 
-| Key | Default | |
-|---|---|---|
-| `WIFI_SSID`, `WIFI_PASS` | | 2.4 GHz only |
-| `IMMICH_URL` | | e.g. `https://photos.example.net` |
-| `IMMICH_API_KEY` | | |
-| `IMMICH_ALBUM` | `Fotolijst` | album name or id (shared albums work too) |
-| `REFRESH_SECONDS` | `3600` | `86400` = daily |
-| `ORIENTATION` | `auto` | `landscape`: landscape photos only · `portrait`: portrait photos only, rotated for a frame standing upright · `auto`: everything, portrait photos rotated |
-| `ROTATION` | `90` | `90` or `270`; flip it if photos come out upside down |
-| `SATURATION` / `CONTRAST` / `BRIGHTNESS` | `1.5` / `1.2` / `1.0` | `1.0` = unchanged |
-| `WARMTH` | `0.0` | shifts towards red, `0`–`0.15` |
+115200 baud, on the XIAO's USB-C port or the dev board's COM port. `NOW` fetches a new
+photo immediately. The log never prints the WiFi password or API key.
 
-The drive is a 512 KB FAT image kept in PSRAM and mirrored to LittleFS, so a pulled
-cable doesn't lose your edits once the frame has stored them.
+## Status
 
-### Serial commands
-
-On either port (115200 baud): `NOW` fetches a new photo immediately.
-The log never prints the WiFi password or API key.
+| | |
+|---|---|
+| ✅ | 13.3" panel, setup screen, web page, Immich fetch, portrait orientation, current photo on the page (tested) |
+| ⚠️ | 13.3" colours: the Spectra 6 palette in `firmware/src/palettes.h` is an estimate, not yet measured |
+| ⚠️ | Not yet tested on hardware: low-power mode and the buttons, battery voltage (the 1:2 divider is an assumption), the `s3_5in65` build of this firmware |
+| ⚠️ | `tools/convert.py` and `tools/calibrate.py` still speak the old serial protocol for the 5.65" panel and need updating |
 
 ## Tools
 
-Send images over the native USB port (no WiFi needed). An image sent this way pauses
-the automatic updates for 10 minutes.
+`tools/epaper.py` is the Python version of the image pipeline (5.65" palette),
+`tools/convert.py` previews a conversion (`--preview out.png`) and `tools/calibrate.py`
+makes colour patches for measuring the palette from a phone photo.
 
-```sh
-PORT=/dev/serial/by-id/usb-Espressif_Systems_Fotolijst_*-if01
-python3 tools/convert.py photo.jpg --preview out.png   # preview the conversion
-python3 tools/convert.py photo.jpg --send $PORT        # show it on the display
-python3 tools/calibrate.py show --send $PORT           # colour patches for calibration
-```
-
-`firmware/test/host/` builds the ESP32 image pipeline on a PC
-(`test/host/build.sh`, after `pio pkg install`) to compare it with the Python version in `tools/epaper.py`.
+`firmware/test/host/` builds the ESP32 image pipeline on a PC (`test/host/build.sh`, after
+`pio pkg install`). `imaging_test in.jpg out.ppm out.bin [acep|spectra] [rotation]
+[fill|contain]` writes a preview and the raw frame; it is used to compare the firmware
+with `tools/epaper.py`.
 
 ## Notes and lessons learned
 
-- **Colours.** The palette in [`tools/epaper.py`](tools/epaper.py) and
-  [`firmware/src/imaging.cpp`](firmware/src/imaging.cpp) was measured from a phone
+- **Colours (5.65").** The ACeP palette in [`tools/epaper.py`](tools/epaper.py) and
+  [`firmware/src/palettes.h`](firmware/src/palettes.h) was measured from a phone
   photo of the calibration patches, white-balanced on the panel white. Black on this
   panel is a slightly bluish dark grey; contrast is about 12:1.
-- **Things that do *not* improve the image** (all measured): forcing another
+- **Things that do *not* improve the 5.65" image** (all measured): forcing another
   temperature/LUT, lowering the PLL frame rate (the OTP LUT overrides it), refreshing
   2–3 times, pre-clearing to black. Pre-clearing with the "clean" colour makes it worse.
   The panel always picks the same waveform at room temperature (11.4 s refresh).
 - **Purple border.** The thin purple line around the active area is part of the panel;
   none of the eight border settings (register 0x50) change it.
 - **JPEGDEC channel order.** Depending on the internal code path (plain C, SSE on a PC,
-  ESP32-S3 SIMD) the decoder's RGB8888 output is R,G,B or B,G,R. The firmware decodes a
+  ESP32-S3 SIMD) the decoder's output has red and blue swapped or not. The firmware decodes a
   tiny red JPEG at each scale once to find out.
+- **Spectra 6.** Seeed's driver for the 13.3" panel and the EE02 schematic were the
+  source for the init sequence and pins; the panel's two controllers each take half of
+  every row.
 - **History.** The first version ran on a Raspberry Pi Pico W, which is too small to
   decode photos and needed a separate conversion server. MicroPython (Waveshare's own
   driver) hung on BUSY on that board; C++ worked.
 
-Code comments and log messages are in Dutch.
+Code comments, log messages and the web page are in Dutch.
 
 ## License
 
 Public domain, see [LICENSE](LICENSE) ([The Unlicense](https://unlicense.org)). Do whatever
 you want with it.
+The 13.3" panel's init sequence in `firmware/src/panel_t133a01.cpp` comes from Seeed
+Studio's Seeed_GFX2 and stays under its MIT licence (notice in that file).

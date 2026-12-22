@@ -1,8 +1,5 @@
-// Logging naar de COM-poort (UART0) en, als die verbonden is, de native USB-poort.
+// Logging naar Serial: USB-CDC op de XIAO, de COM-poort op het oude S3-bordje.
 #pragma once
 #include <Arduino.h>
-#include <USB.h>
-
-extern USBCDC USBSerial;
 
 void logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

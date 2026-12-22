@@ -1,68 +1,68 @@
 #include "settings.h"
+#include "log.h"
 
-Settings parseSettings(const String &text) {
+#include <Preferences.h>
+#include <WiFi.h>
+#include <esp_random.h>
+
+static const char *NS = "fotolijst";
+
+Settings loadSettings() {
   Settings s;
-  int pos = 0;
-  while (pos < (int)text.length()) {
-    int nl = text.indexOf('\n', pos);
-    if (nl < 0) nl = text.length();
-    String line = text.substring(pos, nl);
-    pos = nl + 1;
-    line.replace("\xEF\xBB\xBF", "");   // BOM van sommige editors
-    line.trim();                          // ook \r van Windows-regeleinden
-    if (line.length() == 0 || line[0] == '#') continue;
-    int eq = line.indexOf('=');
-    if (eq < 0) continue;
-    String k = line.substring(0, eq), v = line.substring(eq + 1);
-    k.trim();
-    v.trim();
-    if (v.length() >= 2 && (v[0] == '"' || v[0] == '\'') && v[v.length() - 1] == v[0])
-      v = v.substring(1, v.length() - 1);
-    k.toUpperCase();
-
-    if (k == "WIFI_SSID") s.wifiSsid = v;
-    else if (k == "WIFI_PASS") s.wifiPass = v;
-    else if (k == "IMMICH_URL") { s.immichUrl = v; while (s.immichUrl.endsWith("/")) s.immichUrl.remove(s.immichUrl.length() - 1); }
-    else if (k == "IMMICH_API_KEY") s.immichKey = v;
-    else if (k == "IMMICH_ALBUM") { if (v.length()) s.immichAlbum = v; }
-    else if (k == "REFRESH_SECONDS") { long n = v.toInt(); if (n >= 60) s.refreshSeconds = n; }
-    else if (k == "ORIENTATION") { v.toLowerCase(); if (v == "landscape" || v == "portrait" || v == "auto") s.orientation = v; }
-    else if (k == "ROTATION") { int n = v.toInt(); if (n == 90 || n == 270) s.rotation = n; }
-    else if (k == "SATURATION") s.saturation = v.toFloat();
-    else if (k == "CONTRAST") s.contrast = v.toFloat();
-    else if (k == "BRIGHTNESS") s.brightness = v.toFloat();
-    else if (k == "WARMTH") s.warmth = v.toFloat();
+  Preferences p;
+  p.begin(NS, false);
+  s.wifiSsid = p.getString("ssid", "");
+  s.wifiPass = p.getString("pass", "");
+  s.immichUrl = p.getString("url", "");
+  s.immichKey = p.getString("key", "");
+  s.immichAlbum = p.getString("album", s.immichAlbum);
+  s.refreshSeconds = p.getUInt("refresh", s.refreshSeconds);
+  s.rotation = p.getInt("rot", s.rotation);
+  s.onlyMatching = p.getBool("match", s.onlyMatching);
+  s.contain = p.getBool("contain", s.contain);
+  s.lowPower = p.getBool("lowpow", s.lowPower);
+  s.saturation = p.getFloat("sat", s.saturation);
+  s.contrast = p.getFloat("con", s.contrast);
+  s.brightness = p.getFloat("bri", s.brightness);
+  s.warmth = p.getFloat("warm", s.warmth);
+  s.apPassword = p.getString("appass", "");
+  if (s.apPassword.length() < 8) {
+    // Zonder verwarrende tekens (0/O, 1/l/I), zodat hij goed van het scherm over te nemen is.
+    const char *chars = "abcdefghjkmnpqrstuvwxyz23456789";
+    s.apPassword = "";
+    for (int i = 0; i < 10; i++) s.apPassword += chars[esp_random() % strlen(chars)];
+    p.putString("appass", s.apPassword);
   }
+  p.end();
+  if (s.rotation != 0 && s.rotation != 90 && s.rotation != 180 && s.rotation != 270) s.rotation = 0;
+  if (s.refreshSeconds < 180) s.refreshSeconds = 180;
   return s;
 }
 
-const char *defaultConfigText() {
-  return
-      "# Fotolijst-instellingen. Pas aan en sla op; na een paar seconden neemt de\r\n"
-      "# fotolijst ze over en haalt hij meteen een nieuwe foto op.\r\n"
-      "\r\n"
-      "# WiFi (alleen 2,4 GHz)\r\n"
-      "WIFI_SSID=\r\n"
-      "WIFI_PASS=\r\n"
-      "\r\n"
-      "# Immich. API-sleutel met alleen de rechten\r\n"
-      "# album.read, asset.read en asset.view. IMMICH_URL bv. https://photos.example.net\r\n"
-      "IMMICH_URL=\r\n"
-      "IMMICH_API_KEY=\r\n"
-      "IMMICH_ALBUM=Fotolijst\r\n"
-      "\r\n"
-      "# Seconden tussen twee foto's (3600 = elk uur, 86400 = dagelijks)\r\n"
-      "REFRESH_SECONDS=3600\r\n"
-      "\r\n"
-      "# landscape = alleen liggende foto's, portrait = alleen staande (gedraaid,\r\n"
-      "# voor een staand lijstje), auto = alles (staande gedraaid)\r\n"
-      "ORIENTATION=auto\r\n"
-      "# 90 of 270: draairichting; staan foto's op hun kop, kies dan de andere\r\n"
-      "ROTATION=90\r\n"
-      "\r\n"
-      "# Beeld (1.0 = ongewijzigd); WARMTH 0..0.15 trekt naar rood\r\n"
-      "SATURATION=1.5\r\n"
-      "CONTRAST=1.2\r\n"
-      "BRIGHTNESS=1.0\r\n"
-      "WARMTH=0.0\r\n";
+void saveSettings(const Settings &s) {
+  Preferences p;
+  if (!p.begin(NS, false)) logf("ERR instellingen: NVS niet te openen\n");
+  if (!p.putString("ssid", s.wifiSsid)) logf("ERR instellingen: schrijven mislukt\n");
+  p.putString("pass", s.wifiPass);
+  p.putString("url", s.immichUrl);
+  p.putString("key", s.immichKey);
+  p.putString("album", s.immichAlbum);
+  p.putUInt("refresh", s.refreshSeconds);
+  p.putInt("rot", s.rotation);
+  p.putBool("match", s.onlyMatching);
+  p.putBool("contain", s.contain);
+  p.putBool("lowpow", s.lowPower);
+  p.putFloat("sat", s.saturation);
+  p.putFloat("con", s.contrast);
+  p.putFloat("bri", s.brightness);
+  p.putFloat("warm", s.warmth);
+  p.end();
+}
+
+String apName() {
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  char buf[24];
+  snprintf(buf, sizeof buf, "Fotolijst-%02X%02X", mac[4], mac[5]);
+  return buf;
 }
