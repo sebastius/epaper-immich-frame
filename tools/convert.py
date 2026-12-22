@@ -1,73 +1,40 @@
 #!/usr/bin/env python3
-"""Zet een foto om naar het 7-kleuren ACeP-formaat (600x448, 4 bit/pixel).
+"""Zet een foto om voor het paneel, als voorbeeld en/of meteen naar de lijst.
 
-Gebruik:
-  convert.py foto.jpg [--preview uit.png] [--send /dev/ttyACM0]
+  convert.py foto.jpg --preview uit.png                 hoe het ongeveer wordt
+  convert.py foto.jpg --send                            op de lijst zetten (USB)
+  convert.py foto.jpg --panel 5in65 --rotation 90 --fit contain --send --port /dev/ttyUSB0
 """
 import argparse
 import sys
-import time
 
-from epaper import FRAME_BYTES, H, W, convert, pack
-
-
-def send(port, data, temp_offset=0, pll=0x3C, passes=1, external_sensor=False, cdi=0x37):
-    import serial
-
-    # Gebruik de native USB-poort van de fotolijst. Openen van de COM-poort (USB-serieel
-    # chip) reset het bordje, en die poort is te traag voor een heel beeld.
-    with serial.Serial(port, 115200, timeout=1) as s:
-        s.reset_input_buffer()
-        tse = (0x80 if external_sensor else 0) | (temp_offset & 0x0F)
-        s.write(b"IMG2" + bytes([tse, pll, passes, cdi]))
-        for i in range(0, len(data), 4096):
-            s.write(data[i:i + 4096])
-        s.flush()
-        t = time.time()
-        received = False   # regels van een eerdere (WiFi-)verversing negeren
-        while time.time() - t < 120 * passes + 60:
-            line = s.readline().decode(errors="replace").strip()
-            if line:
-                print("  lijst:", line)
-            if line.startswith("OK ontvangen") or line.startswith("ERR timeout"):
-                received = True
-            if received and line.startswith(("DONE", "ERR")):
-                return line.startswith("DONE")
-    print("  geen antwoord van de fotolijst")
-    return False
+from epaper import PANELS, send
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("image")
-    ap.add_argument("--preview")
-    ap.add_argument("--send")
-    ap.add_argument("--clear", action="store_true",
-                    help="maak het scherm eerst wit (zoals de Waveshare-demo)")
-    ap.add_argument("--temp-offset", type=int, default=0,
-                    help="-8..7: laat het paneel een koudere/warmere LUT kiezen")
-    ap.add_argument("--pll", type=lambda v: int(v, 0), default=0x3C,
-                    help="frame rate, 0x3C = 50 Hz (standaard)")
-    ap.add_argument("--external-sensor", action="store_true",
-                    help="laat de chip een (niet aanwezige) externe sensor lezen")
-    ap.add_argument("--passes", type=int, default=1, help="aantal keer verversen (1-3)")
+    ap.add_argument("--panel", choices=PANELS, default="13in3")
+    ap.add_argument("--rotation", type=int, choices=(0, 90, 180, 270), default=0,
+                    help="zoals 'Stand' in de webinterface")
+    ap.add_argument("--fit", choices=("fill", "contain"), default="fill",
+                    help="fill = bijsnijden, contain = hele foto met witte randen")
+    ap.add_argument("--preview", help="PNG met het resultaat in de paneelkleuren")
+    ap.add_argument("--send", action="store_true", help="naar de lijst sturen")
+    ap.add_argument("--port", help="seriële poort (standaard: zoeken)")
     ap.add_argument("--saturation", type=float, default=1.5)
     ap.add_argument("--contrast", type=float, default=1.2)
-    ap.add_argument("--warmth", type=float, default=0.0,
-                    help="trekt het beeld naar rood (0 = neutraal)")
+    ap.add_argument("--brightness", type=float, default=1.0)
+    ap.add_argument("--warmth", type=float, default=0.0, help="trekt het beeld naar rood (0 = neutraal)")
     a = ap.parse_args()
 
-    q = convert(a.image, saturation=a.saturation, contrast=a.contrast, warmth=a.warmth)
+    panel = PANELS[a.panel]
+    q = panel.convert(a.image, a.rotation, a.fit, a.saturation, a.contrast, a.brightness, a.warmth)
     if a.preview:
-        q.convert("RGB").save(a.preview)
+        panel.preview(q).save(a.preview)
         print("preview:", a.preview)
     if a.send:
-        if a.clear:
-            print("scherm wit maken...")
-            if not send(a.send, bytes([0x11]) * (W * H // 2)):
-                sys.exit(1)
-        ok = send(a.send, pack(q), a.temp_offset, a.pll, a.passes, a.external_sensor)
-        sys.exit(0 if ok else 1)
+        sys.exit(0 if send(a.port, panel.pack(q, a.rotation)) else 1)
 
 
 if __name__ == "__main__":

@@ -20,8 +20,8 @@ static const PaletteColor PALETTE_ACEP7[] = {
     {202, 131, 51, 6},   // oranje
 };
 
-// E Ink Spectra 6 (13.3" T133A01). Eerste schatting; nog te kalibreren met
-// tools/calibrate.py en een foto van het paneel.
+// E Ink Spectra 6 (13.3" T133A01). Geschat, niet gemeten; naast elkaar met dezelfde foto
+// op een telefoon goed genoeg bevonden (2026-12-22). Meten kan met tools/calibrate.py.
 static const PaletteColor PALETTE_SPECTRA6[] = {
     {30, 30, 35, 0},     // zwart
     {230, 230, 225, 1},  // wit

@@ -6,8 +6,9 @@
 // - "Altijd aan": blijft wakker; de webinterface is bereikbaar op het thuisnetwerk
 //   (http://fotolijst.local of het IP-adres). "Zuinig": diepe slaap tussen foto's; een knop
 //   wekt de lijst en opent de instellingen.
-// - Serieel (USB, 115200 baud): "NOW" haalt meteen een foto op; "IMG0" + frame toont een
-//   testbeeld (tools/convert.py, tools/calibrate.py).
+// - Serieel (USB, 115200 baud): "NOW" haalt meteen een foto op. Testbeeld: "IMG0", de lijst
+//   antwoordt "READY", dan het ruwe frame in blokken van 8 KB die elk met "K" bevestigd
+//   worden (tools/convert.py, tools/calibrate.py).
 #include <Arduino.h>
 #include <ESPmDNS.h>
 #include <WiFi.h>
@@ -75,6 +76,7 @@ static int pressedButton() {
 }
 
 static const char *buttonName(int pin) {
+  if (pin < 0) return "?";   // bord zonder knoppen: BUTTON_* zijn dan ook -1
   return pin == BUTTON_NEW ? "nieuwe foto" : pin == BUTTON_PREV ? "vorige foto" : pin == BUTTON_SETUP ? "instellen" : "?";
 }
 
@@ -199,22 +201,41 @@ static uint32_t update(bool previous = false) {
 // ------------------------------------------------------------ serieel testbeeld
 
 static void handleSerial() {
-  if (!Serial.available()) return;
+  Stream *port = commandPort();
+  if (!port) return;
+  Stream &in = *port;
   char head[5] = {0};
-  if (Serial.readBytes(head, 3) != 3) return;
+  if (in.readBytes(head, 3) != 3) return;
+  if (!strncmp(head, "PAG", 3)) {   // voorbeeldpagina met verzonnen gegevens, voor de README
+    const String page = webui::demoPage();
+    Serial.print("<<<PAGE\n");
+    Serial.print(page);
+    Serial.print("\nPAGE>>>\n");
+    return;
+  }
   if (!strncmp(head, "NOW", 3)) {
     fetchNow = true;
     return;
   }
-  if (strncmp(head, "IMG", 3) || Serial.readBytes(head + 3, 1) != 1 || head[3] != '0') return;
-  size_t got = 0;
+  if (strncmp(head, "IMG", 3) || in.readBytes(head + 3, 1) != 1 || head[3] != '0') return;
+  // Handdruk: de pc stuurt het beeld pas als de lijst echt leest (ze kan net bezig zijn
+  // geweest met een foto; wat dan binnenkomt, raakt deels verloren).
+  // Daarna in blokken van 8 KB, elk bevestigd met "K": de native USB houdt de pc niet
+  // tegen als de ontvangstbuffer vol is, dus de pc wacht op die bevestiging.
+  constexpr size_t CHUNK = 8192;
+  logf("READY\n");
+  size_t got = 0, acked = 0;
   uint32_t last = millis();
   while (got < FRAME_BYTES) {
-    int n = Serial.available();
+    int n = in.available();
     if (n > 0) {
-      got += Serial.readBytes(frame + got, min((size_t)n, (size_t)(FRAME_BYTES - got)));
+      got += commandRead(port, frame + got, min((size_t)n, (size_t)(FRAME_BYTES - got)));
       last = millis();
-    } else if (millis() - last > 3000) {
+      if (got - acked >= CHUNK && got < FRAME_BYTES) {
+        acked += CHUNK;
+        port->print("K\n");
+      }
+    } else if (millis() - last > 5000) {
       logf("ERR timeout na %u bytes\n", (unsigned)got);
       return;
     }
@@ -233,7 +254,9 @@ static void handleSerial() {
 // ------------------------------------------------------------ setup/loop
 
 void setup() {
+  Serial.setRxBufferSize(16384);   // testbeelden komen in grote brokken binnen
   Serial.begin(115200);
+  logBegin();
   Serial.setTimeout(500);
   delay(300);
   logf("\nfotolijst: %s, PSRAM %lu KB vrij\n", BOARD_NAME, (unsigned long)(ESP.getFreePsram() >> 10));
@@ -259,17 +282,18 @@ void setup() {
       if (pin >= 0 && (mask >> pin) & 1) wakeButton = pin;
     logf("gewekt door knop GPIO %d (%s)\n", wakeButton, buttonName(wakeButton));
   }
-  logf("instellingen: wifi '%s', album '%s', elke %lu s, stand %d, %s\n", settings.wifiSsid.c_str(),
-       settings.immichAlbum.c_str(), (unsigned long)settings.refreshSeconds, settings.rotation,
-       settings.lowPower ? "zuinig" : "altijd aan");
+  logf("instellingen: wifi '%s', album '%s', elke %lu s, stand %d, %s, naam '%s', MQTT %s\n",
+       settings.wifiSsid.c_str(), settings.immichAlbum.c_str(), (unsigned long)settings.refreshSeconds,
+       settings.rotation, settings.lowPower ? "zuinig" : "altijd aan", settings.hostname.c_str(),
+       settings.mqttHost.length() ? settings.mqttHost.c_str() : "uit");
 
   if (!settings.complete()) {
     enterSetup("Nog niet ingesteld.", 0);
-  } else if (wakeButton == BUTTON_SETUP) {
+  } else if (wakeButton >= 0 && wakeButton == BUTTON_SETUP) {
     connectWifi();   // zodat ook het adres op het thuisnetwerk getoond kan worden
     enterSetup("Instellingen geopend met de knop.", SETUP_TIMEOUT_MS);
   } else {
-    previousNow = wakeButton == BUTTON_PREV;
+    previousNow = wakeButton >= 0 && wakeButton == BUTTON_PREV;
     fetchNow = true;
   }
 }

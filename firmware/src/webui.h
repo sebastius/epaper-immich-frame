@@ -56,6 +56,9 @@ void requestFetch(bool previous);
 // Alleen gebruiken met de lock vast.
 const uint8_t *photoForPublish(size_t &len, uint32_t &version);
 
+// De pagina met verzonnen gegevens (voor een screenshot in de README; serieel "PAGE").
+String demoPage();
+
 // De bewaarde JPEG (alleen te gebruiken door de hoofdtaak, die hem ook vrijgeeft).
 const uint8_t *photoData(size_t &len);
 

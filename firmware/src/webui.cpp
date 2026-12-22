@@ -81,15 +81,22 @@ static bool allowed() {
   return false;
 }
 
-static void handleRoot() {
-  logf("web: GET /\n");
-  if (!allowed()) return;
-  const Settings &s = *cfg;
+// Wat de pagina over het netwerk laat zien (los gehouden, zodat er ook een voorbeeldpagina
+// met verzonnen gegevens van te maken is, zie demoPage).
+struct PageNet {
+  bool connected = false, ap = false;
+  String ssid, ip, mac, apName, apIp, scanOptions, mqttStatus;
+  int rssi = 0;
+  bool photo = false;
+  uint32_t photoVersion = 0, minutesAgo = 0;
+};
+
+static String renderPage(const Settings &s, const Status &st, const PageNet &n) {
   String h;
   h.reserve(8000);
   h += "<!DOCTYPE html><html lang=nl><head><meta charset=utf-8>"
        "<meta name=viewport content='width=device-width,initial-scale=1'><title>Fotolijst</title>";
-  if (status->activity.length()) h += "<meta http-equiv=refresh content=10>";   // klaar? dan nieuwe foto
+  if (st.activity.length()) h += "<meta http-equiv=refresh content=10>";   // klaar? dan nieuwe foto
   h += "<style>";
   h += CSS;
   h += "</style></head><body><h1>Fotolijst</h1>";
@@ -97,35 +104,35 @@ static void handleRoot() {
   // Status
   h += "<fieldset><legend>Status</legend><table>";
   h += "<tr><td>Lijst</td><td>" + esc(BOARD_NAME) + "</td></tr>";
-  if (WiFi.status() == WL_CONNECTED) {
-    const String ip = WiFi.localIP().toString();
-    h += "<tr><td>Wifi</td><td>" + esc(WiFi.SSID()) + " (" + String(WiFi.RSSI()) + " dBm)</td></tr>";
+  if (n.connected) {
+    const String &ip = n.ip;
+    h += "<tr><td>Wifi</td><td>" + esc(n.ssid) + " (" + String(n.rssi) + " dBm)</td></tr>";
     h += "<tr><td>Adres</td><td><a href=\"http://" + ip + "/\">" + ip + "</a>";
-    if (!cfg->lowPower)
-      h += " &middot; <a href=\"http://" + esc(cfg->hostname) + ".local/\">" + esc(cfg->hostname) + ".local</a>";
+    if (!s.lowPower)
+      h += " &middot; <a href=\"http://" + esc(s.hostname) + ".local/\">" + esc(s.hostname) + ".local</a>";
     h += "</td></tr>";
   } else {
     h += "<tr><td>Wifi</td><td>niet verbonden</td></tr>";
   }
-  if (apOn)
-    h += "<tr><td>Wifipunt</td><td>" + esc(apName()) + " (" + WiFi.softAPIP().toString() + ")</td></tr>";
-  h += "<tr><td>MAC</td><td>" + WiFi.macAddress() + "</td></tr>";
-  String ago = status->lastMillis ? " (" + String((millis() - status->lastMillis) / 60000) + " min geleden)" : "";
-  h += "<tr><td>Laatste foto</td><td class=" + String(status->lastOk ? "ok" : "err") + ">" +
-       esc(status->lastResult) + ago + "</td></tr>";
-  if (status->batteryVolts > 0)
-    h += "<tr><td>Accu</td><td>ca. " + String(status->batteryVolts, 2) + " V</td></tr>";
-  if (status->activity.length())
-    h += "<tr><td>Nu bezig</td><td>" + esc(status->activity) + "&hellip;</td></tr>";
+  if (n.ap)
+    h += "<tr><td>Wifipunt</td><td>" + esc(n.apName) + " (" + n.apIp + ")</td></tr>";
+  h += "<tr><td>MAC</td><td>" + n.mac + "</td></tr>";
+  String ago = st.lastMillis ? " (" + String(n.minutesAgo) + " min geleden)" : "";
+  h += "<tr><td>Laatste foto</td><td class=" + String(st.lastOk ? "ok" : "err") + ">" +
+       esc(st.lastResult) + ago + "</td></tr>";
+  if (st.batteryVolts > 0)
+    h += "<tr><td>Accu</td><td>ca. " + String(st.batteryVolts, 2) + " V</td></tr>";
+  if (st.activity.length())
+    h += "<tr><td>Nu bezig</td><td>" + esc(st.activity) + "&hellip;</td></tr>";
   h += "</table>";
-  if (photo) {
-    h += "<p><a href=/photo.jpg><img src=\"/photo.jpg?v=" + String(photoVersion) +
+  if (n.photo) {
+    h += "<p><a href=/photo.jpg><img src=\"/photo.jpg?v=" + String(n.photoVersion) +
          "\" alt=\"de foto op het scherm\"></a></p>";
   }
-  if (status->photoId.length()) {
-    h += "<p>" + esc(status->photoName);
-    if (status->photoDate.length()) h += (status->photoName.length() ? ", " : "") + esc(status->photoDate);
-    h += " &middot; <a target=_blank href=\"" + esc(cfg->immichUrl) + "/photos/" + esc(status->photoId) +
+  if (st.photoId.length()) {
+    h += "<p>" + esc(st.photoName);
+    if (st.photoDate.length()) h += (st.photoName.length() ? ", " : "") + esc(st.photoDate);
+    h += " &middot; <a target=_blank href=\"" + esc(s.immichUrl) + "/photos/" + esc(st.photoId) +
          "\">in Immich openen</a></p>";
   }
   h += "<form method=post action=/now><button>Nu een nieuwe foto</button>"
@@ -136,7 +143,7 @@ static void handleRoot() {
   // Wifi
   h += "<fieldset><legend>Wifi</legend><label>Netwerk (alleen 2,4 GHz)</label>"
        "<input name=ssid list=nets required value=\"" + esc(s.wifiSsid) + "\"><datalist id=nets>" +
-       scanOptions + "</datalist><label>Wachtwoord</label>" + secretField("pass", s.wifiPass) +
+       n.scanOptions + "</datalist><label>Wachtwoord</label>" + secretField("pass", s.wifiPass) +
        "<label>Naam op het netwerk</label><input name=host required maxlength=32 pattern=\"[a-z0-9]([a-z0-9\\-]*[a-z0-9])?\" value=\"" +
        esc(s.hostname) + "\"><div class=hint>Kleine letters, cijfers en '-'. De lijst is dan ook bereikbaar als "
        "http://<i>naam</i>.local (niet in de zuinige stand).</div></fieldset>";
@@ -187,7 +194,7 @@ static void handleRoot() {
        "placeholder=\"leeg = uit\" value=\"" + esc(s.mqttHost) + "\"><label>Poort</label><input name=mqport "
        "type=number min=1 max=65535 value=\"" + String(s.mqttPort) + "\"><label>Gebruiker</label><input name=mquser "
        "autocomplete=off value=\"" + esc(s.mqttUser) + "\"><label>Wachtwoord</label>" + secretField("mqpass", s.mqttPass) +
-       "<div class=hint>Home Assistant vindt de lijst dan vanzelf (MQTT discovery). Status: " + esc(ha::statusText()) +
+       "<div class=hint>Home Assistant vindt de lijst dan vanzelf (MQTT discovery). Status: " + esc(n.mqttStatus) +
        ".</div></fieldset>";
   h += "<fieldset><legend>Toegang</legend><label>Wachtwoord voor deze pagina</label>" +
        secretField("webpass", s.webPass) +
@@ -205,7 +212,60 @@ static void handleRoot() {
        "};for(var k in v)f[k].value=v[k].toFixed(2)\">Standaardwaarden</button>"
        "<div class=hint>Vult de standaardwaarden in; druk daarna op Opslaan.</div>";
   h += "</fieldset><button>Opslaan</button></form></body></html>";
-  server.send(200, "text/html; charset=utf-8", h);
+  return h;
+}
+
+static void handleRoot() {
+  logf("web: GET /\n");
+  if (!allowed()) return;
+  PageNet n;
+  n.connected = WiFi.status() == WL_CONNECTED;
+  n.ssid = WiFi.SSID();
+  n.ip = WiFi.localIP().toString();
+  n.rssi = WiFi.RSSI();
+  n.mac = WiFi.macAddress();
+  n.ap = apOn;
+  n.apName = apName();
+  n.apIp = WiFi.softAPIP().toString();
+  n.scanOptions = scanOptions;
+  n.mqttStatus = ha::statusText();
+  n.photo = photo != nullptr;
+  n.photoVersion = photoVersion;
+  n.minutesAgo = status->lastMillis ? (millis() - status->lastMillis) / 60000 : 0;
+  server.send(200, "text/html; charset=utf-8", renderPage(*cfg, *status, n));
+}
+
+String demoPage() {
+  Settings s;   // standaardwaarden, aangevuld met verzonnen gegevens
+  s.wifiSsid = "Thuisnetwerk";
+  s.wifiPass = "voorbeeld-wachtwoord";
+  s.immichUrl = "https://photos.example.net";
+  s.immichKey = "voorbeeld-api-sleutel";
+  s.immichAlbum = "Fotolijst";
+  s.refreshSeconds = 3600;
+  s.mqttHost = "homeassistant.local";
+  s.mqttUser = "fotolijst";
+  s.mqttPass = "voorbeeld";
+  Status st;
+  st.lastResult = "staande foto 3f2a9c1e";
+  st.lastOk = true;
+  st.lastMillis = 1;
+  st.batteryVolts = HAS_BATTERY ? 4.07f : 0;
+  st.photoId = "3f2a9c1e-0000-0000-0000-000000000000";
+  st.photoName = "IMG_2041.jpg";
+  st.photoDate = "14-07-2025";
+  PageNet n;
+  n.connected = true;
+  n.ssid = s.wifiSsid;
+  n.ip = "192.0.2.34";   // documentatie-adres (RFC 5737)
+  n.rssi = -58;
+  n.mac = "02:00:00:12:34:56";
+  n.scanOptions = "<option value=\"Thuisnetwerk\"><option value=\"Buren\">";
+  n.mqttStatus = "verbonden met homeassistant.local";
+  n.photo = true;
+  n.photoVersion = 1;
+  n.minutesAgo = 12;
+  return renderPage(s, st, n);
 }
 
 static void page(const String &title, const String &text) {

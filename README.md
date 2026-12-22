@@ -83,6 +83,12 @@ The slide switch connects the battery. In low-power mode the buttons also wake t
 
 ### The web page
 
+<img src="docs/webui.png" alt="The frame's web page" width="380" align="right">
+
+The screenshot shows the page with made-up data (the firmware renders it with serial
+command `PAG`, so no real settings end up in the picture); the photo is Vermeer's
+*The Milkmaid* (Rijksmuseum, public domain).
+
 | Section | Settings |
 |---|---|
 | Status | WiFi, IP address and `name.local` link, MAC, last result, battery voltage, what the frame is busy with, the photo on the screen (name, date, link to Immich), **Nu een nieuwe foto** / **Vorige foto** (new / previous photo) |
@@ -229,32 +235,48 @@ Settings live in the ESP32's flash (NVS) and survive reflashing.
 
 ### Serial
 
-115200 baud, on the XIAO's USB-C port or the dev board's COM port. `NOW` fetches a new
-photo immediately. The log never prints the WiFi password or API key.
+115200 baud, on the XIAO's USB-C port, or the dev board's COM port or native USB port
+(both carry the log and accept commands). `NOW` fetches a new photo immediately, `PAG`
+prints the web page filled with made-up data, and `IMG0` shows a test image (see Tools).
+The log never prints the WiFi password or API key.
 
 ## Status
 
 | | |
 |---|---|
 | ✅ | 13.3" panel, setup screen, web page (incl. page password and re-converting), Immich fetch, portrait orientation, buttons, previous photo, Home Assistant over MQTT (tested) |
-| ⚠️ | 13.3" colours: the Spectra 6 palette in `firmware/src/palettes.h` is an estimate, not yet measured |
-| ⚠️ | Not yet tested on hardware: low-power mode, battery voltage (the 1:2 divider is an assumption), the `s3_5in65` build of this firmware |
-| ⚠️ | `tools/convert.py` and `tools/calibrate.py` still speak the old serial protocol for the 5.65" panel and need updating |
+| ✅ | 13.3" colours: the Spectra 6 palette in `firmware/src/palettes.h` is an estimate, not measured, but compares well with the same photo on a phone |
+| ✅ | The `s3_5in65` build on the old 5.65" frame, including Home Assistant; the tools on both panels |
+| ⚠️ | Not yet tested on hardware: low-power mode, battery voltage (the 1:2 divider is an assumption) |
 
 ## Tools
 
-`tools/epaper.py` is the Python version of the image pipeline (5.65" palette),
-`tools/convert.py` previews a conversion (`--preview out.png`) and `tools/calibrate.py`
-makes colour patches for measuring the palette from a phone photo.
+Python versions of the conversion and a few helpers, for either panel (`--panel 13in3`,
+the default, or `5in65`). They read the panel colours from
+[`firmware/src/palettes.h`](firmware/src/palettes.h), so there is one place to change them.
+
+```sh
+python3 tools/convert.py photo.jpg --preview out.png             # preview the conversion
+python3 tools/convert.py photo.jpg --rotation 90 --fit contain --send   # show it on the frame
+python3 tools/calibrate.py show                                  # colour patches on the frame
+python3 tools/calibrate.py measure phone.jpg x0 y0 x1 y1         # measure them in a photo
+```
+
+`--send` finds the frame on USB by itself (or pass `--port`; with two frames connected,
+do), sends `IMG0`, waits for the frame's `READY` and then sends the raw frame in 8 KB
+blocks, each acknowledged with `K` (the ESP32-S3's native USB drops data instead of
+holding the PC back when its buffer is full). 960 KB take about 3.5 s. A test image stays up for 10 minutes, then
+the frame carries on with photos. `calibrate.py measure` prints a proposal in the format
+of `palettes.h`, white-balanced on the panel white.
 
 `firmware/test/host/` builds the ESP32 image pipeline on a PC (`test/host/build.sh`, after
 `pio pkg install`). `imaging_test in.jpg out.ppm out.bin [acep|spectra] [rotation]
-[fill|contain]` writes a preview and the raw frame; it is used to compare the firmware
-with `tools/epaper.py`.
+[fill|contain]` writes a preview and the raw frame; `tools/epaper.py` gives nearly the
+same result (on average within about 1/255 after blurring).
 
 ## Notes and lessons learned
 
-- **Colours (5.65").** The ACeP palette in [`tools/epaper.py`](tools/epaper.py) and
+- **Colours (5.65").** The ACeP palette in
   [`firmware/src/palettes.h`](firmware/src/palettes.h) was measured from a phone
   photo of the calibration patches, white-balanced on the panel white. Black on this
   panel is a slightly bluish dark grey; contrast is about 12:1.
