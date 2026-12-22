@@ -149,7 +149,7 @@ address or **http://fotolijst.local** (or the host name you chose).
 
 Fill in your MQTT broker on the web page (an IP address or a name your router's DNS
 knows; `.local` names only work if the broker announces itself over mDNS). The frame
-then appears by itself under *Settings → Devices & services → MQTT* as **Fotolijst**
+then appears by itself under *Settings → Devices & services → MQTT* under its host name (e.g. **fotolijst**)
 (MQTT discovery, prefix `homeassistant`):
 
 | Kind | Entities |

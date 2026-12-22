@@ -83,7 +83,7 @@ static void publishDiscovery() {
   JsonDocument d;
   JsonObject dev = d["dev"].to<JsonObject>();
   dev["ids"][0] = devId;
-  dev["name"] = "Fotolijst";
+  dev["name"] = cfg->hostname;   // de naam op het netwerk, zodat meerdere lijsten uit elkaar te houden zijn
   dev["mf"] = "epaper-immich-frame";
   dev["mdl"] = BOARD_NAME;
   dev["sw"] = FW_VERSION;
